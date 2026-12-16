@@ -43,6 +43,12 @@ android {
         versionName = "1.0.0-phase1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        ndk {
+            // GeckoView ships native libraries for arm64-v8a, armeabi-v7a, and
+            // x86_64. Shipping all three more than triples the APK size. The
+            // target device matrix is 64-bit ARM, so keep only arm64-v8a.
+            abiFilters += "arm64-v8a"
+        }
         buildConfigField("String", "GECKOVIEW_VERSION", "\"${libs.versions.geckoview.get()}\"")
         buildConfigField("String", "DIAGNOSTICS_SCHEMA", "\"1\"")
     }
@@ -57,10 +63,20 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
+    }
+
     packaging {
         jniLibs {
             // GeckoView ships a large native library set. Legacy packaging keeps
             // installation predictable across the OEM devices in the test matrix.
+            useLegacyPackaging = true
+        }
+        dex {
+            // Compressing dex reduces the download size substantially; startup
+            // is slightly slower because the dex is extracted on install.
             useLegacyPackaging = true
         }
         resources {
@@ -81,7 +97,14 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+            )
+            vcsInfo {
+                include = false
+            }
             if (releaseSigningConfigured) {
                 signingConfig = signingConfigs.getByName("release")
             }

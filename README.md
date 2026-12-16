@@ -47,6 +47,7 @@ Requirements:
 - Android SDK platform **37.2** and build-tools **37.0.0** (the current AndroidX/Compose releases
   require compileSdk ≥ 37.1). `targetSdk` remains **36** as specified.
 - `local.properties` with `sdk.dir=...`
+- The packaged GeckoView native libraries support `arm64-v8a` only.
 
 ```bash
 ./gradlew --no-daemon lintDebug testDebugUnitTest assembleDebug
