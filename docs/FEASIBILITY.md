@@ -122,8 +122,9 @@ best-effort recovery. Long-run behaviour is measured, not guaranteed. See
 
 - GeckoView may still be rejected by Google at a later sign-in step. That result is not yet known.
 - Desktop layout on a 1080 px-wide portrait phone is dense; landscape is more usable.
-- The APK includes only `arm64-v8a` GeckoView native libraries to keep its size manageable; 32-bit
-  ARM and x86_64 devices are not supported by this prototype build.
+- Release builds are split per ABI (`arm64-v8a`, `armeabi-v7a`, `x86_64`) and also produce a
+  universal APK. Each per-ABI APK contains only its own GeckoView native libraries to keep its
+  size manageable (~90–100 MiB); the universal APK covers devices whose ABI is unknown.
 - The process-restore path restores only the last URL, never runtime or job state.
 - No tab strip: popup targets load into the single session.
 - The WebView baseline is a comparison harness, not a product surface.

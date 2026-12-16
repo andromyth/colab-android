@@ -43,12 +43,6 @@ android {
         versionName = "1.0.0-phase1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        ndk {
-            // GeckoView ships native libraries for arm64-v8a, armeabi-v7a, and
-            // x86_64. Shipping all three more than triples the APK size. The
-            // target device matrix is 64-bit ARM, so keep only arm64-v8a.
-            abiFilters += "arm64-v8a"
-        }
         buildConfigField("String", "GECKOVIEW_VERSION", "\"${libs.versions.geckoview.get()}\"")
         buildConfigField("String", "DIAGNOSTICS_SCHEMA", "\"1\"")
     }
@@ -66,6 +60,21 @@ android {
     dependenciesInfo {
         includeInApk = false
         includeInBundle = false
+    }
+
+    splits {
+        abi {
+            // GeckoView ships native libraries for arm64-v8a, armeabi-v7a, and
+            // x86_64 (emulators). Ship a small per-ABI APK for each so the
+            // arm64-v8a download stays ~90 MiB, plus a universal APK for
+            // devices whose ABI is unknown. Shipping only arm64-v8a in a single
+            // APK made the build fail to install on x86_64 emulators and 32-bit
+            // ARM devices.
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a", "x86_64")
+            isUniversalApk = true
+        }
     }
 
     packaging {

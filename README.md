@@ -47,7 +47,8 @@ Requirements:
 - Android SDK platform **37.2** and build-tools **37.0.0** (the current AndroidX/Compose releases
   require compileSdk ≥ 37.1). `targetSdk` remains **36** as specified.
 - `local.properties` with `sdk.dir=...`
-- The packaged GeckoView native libraries support `arm64-v8a` only.
+- The packaged GeckoView native libraries support `arm64-v8a` (phones), `armeabi-v7a` (32-bit ARM),
+  and `x86_64` (emulators). Release builds produce one small APK per ABI plus a universal APK.
 
 ```bash
 ./gradlew --no-daemon lintDebug testDebugUnitTest assembleDebug
@@ -73,7 +74,15 @@ in, or set `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_AL
 ./gradlew --no-daemon assembleRelease
 ```
 
-APK: `app/build/outputs/apk/release/app-release.apk`
+Release APKs under `app/build/outputs/apk/release/`:
+
+- `app-arm64-v8a-release.apk` — 64-bit ARM phones (smallest, recommended)
+- `app-armeabi-v7a-release.apk` — 32-bit ARM devices
+- `app-x86_64-release.apk` — x86_64 emulators
+- `app-universal-release.apk` — all ABIs, for devices with an unknown architecture
+
+Each APK contains only its own ABI's GeckoView native libraries (except the universal APK), so
+the per-ABI downloads stay around 90–100 MiB.
 
 ## Security and privacy posture
 
