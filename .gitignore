@@ -10,3 +10,8 @@ captures/
 app/release/
 *.apk
 *.aab
+keystore.properties
+*.jks
+*.keystore
+*.p12
+*.pfx
