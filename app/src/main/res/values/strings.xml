@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Colab Workspace</string>
+    <string name="webview_baseline_title">WebView baseline (test only)</string>
+</resources>
