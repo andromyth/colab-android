@@ -4,11 +4,14 @@ import android.graphics.Color as AndroidColor
 import android.os.Build
 import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -20,16 +23,18 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -43,25 +48,23 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.colabworkspace.browser.BrowserSessionHolder
@@ -69,10 +72,12 @@ import com.colabworkspace.browser.BrowserViewState
 import com.colabworkspace.browser.PendingDownload
 import com.colabworkspace.browser.PendingFilePrompt
 import com.colabworkspace.browser.PendingJsPrompt
+import com.colabworkspace.browser.PopupViewState
 import com.colabworkspace.diagnostics.DiagnosticsLog
 import com.colabworkspace.session.BackgroundTrialStore
-import com.colabworkspace.session.SessionStatus
 import com.colabworkspace.session.SessionSnapshot
+import com.colabworkspace.session.SessionStatus
+import com.colabworkspace.util.Urls
 import kotlinx.coroutines.delay
 import org.mozilla.geckoview.GeckoView
 import java.time.Duration
@@ -106,7 +111,14 @@ fun WorkspaceRoute(
     var showAbout by rememberSaveable { mutableStateOf(false) }
     var showClearData by rememberSaveable { mutableStateOf(false) }
     var showReloadConfirm by rememberSaveable { mutableStateOf(false) }
+    var reloadReason by rememberSaveable { mutableStateOf<String?>(null) }
+    var headerExpanded by rememberSaveable { mutableStateOf(false) }
+    var showKeyBar by rememberSaveable { mutableStateOf(false) }
+    var chromeHidden by rememberSaveable { mutableStateOf(false) }
     var launchedFilePromptId by rememberSaveable { mutableStateOf<Long?>(null) }
+
+    val activePopup = state.popup
+    val activeIsLoading = activePopup?.isLoading ?: state.isLoading
 
     LaunchedEffect(state.message?.id) {
         val message = state.message ?: return@LaunchedEffect
@@ -122,8 +134,16 @@ fun WorkspaceRoute(
         }
     }
 
-    BackHandler(enabled = state.canGoBack && !showDiagnostics) {
-        browser.goBack()
+    BackHandler(
+        enabled = !showDiagnostics &&
+            (activePopup != null || chromeHidden || headerExpanded || state.canGoBack),
+    ) {
+        when {
+            activePopup != null -> browser.goBack()
+            chromeHidden -> chromeHidden = false
+            headerExpanded -> headerExpanded = false
+            state.canGoBack -> browser.goBack()
+        }
     }
 
     if (showDiagnostics) {
@@ -141,13 +161,48 @@ fun WorkspaceRoute(
         Box(modifier = Modifier.fillMaxSize()) {
             BrowserSurface(browser = browser)
             if (!isInPip) {
-                TextButton(
-                    onClick = { browser.exitFullScreen() },
+                Surface(
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+                    shape = RoundedCornerShape(20.dp),
                     modifier = Modifier
                         .align(Alignment.TopEnd)
+                        .then(if (edgeToEdge) Modifier.statusBarsPadding() else Modifier)
                         .padding(12.dp),
                 ) {
-                    Text("Exit fullscreen")
+                    TextButton(
+                        onClick = { browser.exitFullScreen() },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        modifier = Modifier.heightIn(min = 36.dp),
+                    ) {
+                        Text("Exit fullscreen")
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    if (chromeHidden && activePopup == null) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .then(if (edgeToEdge) Modifier.statusBarsPadding().navigationBarsPadding().imePadding() else Modifier),
+        ) {
+            BrowserSurface(browser = browser)
+            Surface(
+                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+                shape = RoundedCornerShape(20.dp),
+                shadowElevation = 2.dp,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(8.dp),
+            ) {
+                TextButton(
+                    onClick = { chromeHidden = false },
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+                    modifier = Modifier.heightIn(min = 34.dp),
+                ) {
+                    Text("Controls", style = MaterialTheme.typography.labelMedium)
                 }
             }
         }
@@ -162,38 +217,65 @@ fun WorkspaceRoute(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             Column(modifier = if (edgeToEdge) Modifier.statusBarsPadding() else Modifier) {
-                if (imeVisible) {
-                    CompactImeBar(onDone = { keyboard?.hide() })
-                } else {
-                    TopAppBar(
-                        title = {
-                            Column {
-                                Text("Colab Workspace", fontWeight = FontWeight.SemiBold)
-                                Text(
-                                    "Unofficial · Phase 1 feasibility prototype",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        },
-                        actions = {
-                            OverflowMenu(
-                                onDiagnostics = { showDiagnostics = true },
-                                onWebViewBaseline = onOpenWebViewBaseline,
-                                onOpenChrome = onOpenChrome,
-                                onClearData = { showClearData = true },
-                                onAbout = { showAbout = true },
+                when {
+                    imeVisible -> CompactImeBar(
+                        popupActive = activePopup != null,
+                        onClosePopup = { browser.closeTopPopup() },
+                        onDone = { keyboard?.hide() },
+                    )
+                    activePopup != null -> PopupTopBar(
+                        popup = activePopup,
+                        onClose = { browser.closeTopPopup() },
+                    )
+                    else -> {
+                        CompactTopBar(
+                            state = state,
+                            expanded = headerExpanded,
+                            showKeyBar = showKeyBar,
+                            onToggleExpanded = { headerExpanded = !headerExpanded },
+                            onToggleViewport = {
+                                val next = !state.desktopViewport
+                                browser.setDesktopViewport(next)
+                                reloadReason = if (next) {
+                                    "Desktop layout enabled. Reload the notebook to apply it?"
+                                } else {
+                                    "Mobile responsive layout enabled. Reload the notebook to apply it?"
+                                }
+                                showReloadConfirm = true
+                            },
+                            onToggleKeyBar = { showKeyBar = !showKeyBar },
+                            onHideChrome = {
+                                headerExpanded = false
+                                chromeHidden = true
+                            },
+                            onDiagnostics = { showDiagnostics = true },
+                            onWebViewBaseline = onOpenWebViewBaseline,
+                            onOpenChrome = onOpenChrome,
+                            onClearData = { showClearData = true },
+                            onAbout = { showAbout = true },
+                        )
+                        if (headerExpanded) {
+                            UrlBar(
+                                browser = browser,
+                                state = state,
+                                onSubmitted = { headerExpanded = false },
                             )
-                        },
-                        colors = TopAppBarDefaults.topAppBarColors(
-                            containerColor = MaterialTheme.colorScheme.surface,
-                        ),
+                            StatusStrip(
+                                snapshot = state.session,
+                                desktopViewport = state.desktopViewport,
+                                onDiagnostics = { showDiagnostics = true },
+                            )
+                        }
+                    }
+                }
+                if (activeIsLoading) {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(2.dp),
                     )
-                    UrlBar(browser = browser, state = state)
-                    StatusStrip(
-                        snapshot = state.session,
-                        onDiagnostics = { showDiagnostics = true },
-                    )
+                } else {
+                    HorizontalDivider()
                 }
             }
         },
@@ -202,16 +284,30 @@ fun WorkspaceRoute(
                 Column(
                     modifier = if (edgeToEdge) Modifier.navigationBarsPadding() else Modifier,
                 ) {
-                    if (state.isLoading) {
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                    }
+                    HorizontalDivider()
                     BrowserToolbar(
                         state = state,
+                        popup = activePopup,
+                        showKeyBar = showKeyBar,
                         browser = browser,
-                        onReload = { showReloadConfirm = true },
+                        onReload = {
+                            if (activePopup != null) {
+                                browser.reloadPopup()
+                            } else {
+                                reloadReason = null
+                                showReloadConfirm = true
+                            }
+                        },
+                        onToggleKeyBar = { showKeyBar = !showKeyBar },
+                        onHideChrome = {
+                            headerExpanded = false
+                            chromeHidden = true
+                        },
                         onEnterPip = onEnterPip,
                     )
-                    KeyboardAccessoryBar(browser = browser)
+                    if (showKeyBar) {
+                        KeyboardAccessoryBar(browser = browser)
+                    }
                 }
             }
         },
@@ -238,18 +334,24 @@ fun WorkspaceRoute(
                     onReject = { browser.rejectJsPrompt(prompt.requestId) },
                 )
             }
-            if (!imeVisible) {
+            if (!imeVisible && activePopup == null) {
                 when (state.session.browser.status) {
                     SessionStatus.AUTH_REQUIRED -> AuthBanner(
                         onOpenChrome = onOpenChrome,
                         onWebViewBaseline = onOpenWebViewBaseline,
                     )
                     SessionStatus.ERROR -> ErrorBanner(
-                        onReload = { showReloadConfirm = true },
+                        onReload = {
+                            reloadReason = null
+                            showReloadConfirm = true
+                        },
                         onOpenChrome = onOpenChrome,
                     )
                     SessionStatus.OFFLINE -> OfflineBanner(
-                        onRetry = { showReloadConfirm = true },
+                        onRetry = {
+                            reloadReason = null
+                            showReloadConfirm = true
+                        },
                     )
                     else -> Unit
                 }
@@ -262,24 +364,32 @@ fun WorkspaceRoute(
 
     if (showReloadConfirm) {
         AlertDialog(
-            onDismissRequest = { showReloadConfirm = false },
+            onDismissRequest = {
+                showReloadConfirm = false
+                reloadReason = null
+            },
             title = { Text("Reload this notebook?") },
             text = {
-                Text(
-                    "Job state is unknown. Reloading can discard unsaved notebook edits. " +
-                        "It does not run cells automatically."
-                )
+                val base = "Job state is unknown. Reloading can discard unsaved notebook edits. " +
+                    "It does not run cells automatically."
+                Text(reloadReason?.let { "$it\n\n$base" } ?: base)
             },
             confirmButton = {
                 TextButton(
                     onClick = {
                         showReloadConfirm = false
+                        reloadReason = null
                         browser.reload()
                     },
                 ) { Text("Reload") }
             },
             dismissButton = {
-                TextButton(onClick = { showReloadConfirm = false }) { Text("Cancel") }
+                TextButton(
+                    onClick = {
+                        showReloadConfirm = false
+                        reloadReason = null
+                    },
+                ) { Text("Cancel") }
             },
         )
     }
@@ -316,10 +426,10 @@ fun WorkspaceRoute(
                 Text(
                     "Colab Workspace is an unofficial Android client prototype. It is not " +
                         "affiliated with or endorsed by Google.\n\n" +
-                        "Phase 1 tests whether the native GeckoView desktop experience can sign " +
-                        "in to Google and run Colab cells reliably. This build does not claim " +
-                        "uninterrupted execution. Google controls hosted runtime lifetime; " +
-                        "Android controls process lifetime.\n\n" +
+                        "Phase 1 tests whether GeckoView can sign in to Google, mount Drive, " +
+                        "and run Colab cells reliably. This build does not claim uninterrupted " +
+                        "execution. Google controls hosted runtime lifetime; Android controls " +
+                        "process lifetime.\n\n" +
                         "No analytics. No credential collection. Diagnostics are local and " +
                         "redacted. No foreground service is used because no Android foreground " +
                         "service type lawfully covers continuous browser-session monitoring."
@@ -347,7 +457,142 @@ private fun BrowserSurface(browser: BrowserSessionHolder) {
 }
 
 @Composable
-private fun UrlBar(browser: BrowserSessionHolder, state: BrowserViewState) {
+private fun CompactTopBar(
+    state: BrowserViewState,
+    expanded: Boolean,
+    showKeyBar: Boolean,
+    onToggleExpanded: () -> Unit,
+    onToggleViewport: () -> Unit,
+    onToggleKeyBar: () -> Unit,
+    onHideChrome: () -> Unit,
+    onDiagnostics: () -> Unit,
+    onWebViewBaseline: () -> Unit,
+    onOpenChrome: () -> Unit,
+    onClearData: () -> Unit,
+    onAbout: () -> Unit,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 46.dp)
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 34.dp)
+                    .clip(RoundedCornerShape(18.dp))
+                    .clickable(onClick = onToggleExpanded),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(statusColor(state.session.browser.status)),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = compactUrlLabel(state.currentUrl),
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (expanded) "Hide" else "URL",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.width(4.dp))
+            OverflowMenu(
+                expanded = expanded,
+                desktopViewport = state.desktopViewport,
+                showKeyBar = showKeyBar,
+                onToggleExpanded = onToggleExpanded,
+                onToggleViewport = onToggleViewport,
+                onToggleKeyBar = onToggleKeyBar,
+                onHideChrome = onHideChrome,
+                onDiagnostics = onDiagnostics,
+                onWebViewBaseline = onWebViewBaseline,
+                onOpenChrome = onOpenChrome,
+                onClearData = onClearData,
+                onAbout = onAbout,
+            )
+        }
+    }
+}
+
+@Composable
+private fun PopupTopBar(
+    popup: PopupViewState,
+    onClose: () -> Unit,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.primaryContainer,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 46.dp)
+                .padding(horizontal = 12.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                val heading = if (popup.depth > 1) {
+                    "Popup window (${popup.depth}) · notebook kept open"
+                } else {
+                    "Popup window · notebook kept open"
+                }
+                Text(
+                    text = heading,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = popup.title?.takeIf { it.isNotBlank() } ?: compactUrlLabel(popup.url),
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Button(
+                onClick = onClose,
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+                modifier = Modifier.heightIn(min = 34.dp),
+            ) {
+                Text("Close", style = MaterialTheme.typography.labelMedium)
+            }
+        }
+    }
+}
+
+@Composable
+private fun UrlBar(
+    browser: BrowserSessionHolder,
+    state: BrowserViewState,
+    onSubmitted: () -> Unit,
+) {
     var text by remember { mutableStateOf(state.currentUrl) }
     var focused by remember { mutableStateOf(false) }
 
@@ -358,7 +603,7 @@ private fun UrlBar(browser: BrowserSessionHolder, state: BrowserViewState) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 4.dp),
+            .padding(horizontal = 8.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         OutlinedTextField(
@@ -368,30 +613,36 @@ private fun UrlBar(browser: BrowserSessionHolder, state: BrowserViewState) {
                 .weight(1f)
                 .onFocusChanged { focused = it.isFocused },
             singleLine = true,
-            label = { Text("https://") },
+            placeholder = { Text("https://colab.research.google.com/") },
+            textStyle = MaterialTheme.typography.bodySmall,
             keyboardOptions = KeyboardOptions(
                 keyboardType = KeyboardType.Uri,
                 imeAction = ImeAction.Go,
             ),
             keyboardActions = KeyboardActions(
                 onGo = {
-                    browser.loadUserInput(text)
+                    if (browser.loadUserInput(text)) onSubmitted()
                     focused = false
                 },
             ),
         )
-        Spacer(modifier = Modifier.width(8.dp))
+        Spacer(modifier = Modifier.width(6.dp))
         Button(
             onClick = {
-                browser.loadUserInput(text)
+                if (browser.loadUserInput(text)) onSubmitted()
                 focused = false
             },
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
         ) { Text("Go") }
     }
 }
 
 @Composable
-private fun StatusStrip(snapshot: SessionSnapshot, onDiagnostics: () -> Unit) {
+private fun StatusStrip(
+    snapshot: SessionSnapshot,
+    desktopViewport: Boolean,
+    onDiagnostics: () -> Unit,
+) {
     var now by remember { mutableStateOf(Instant.now()) }
     LaunchedEffect(Unit) {
         while (true) {
@@ -407,7 +658,7 @@ private fun StatusStrip(snapshot: SessionSnapshot, onDiagnostics: () -> Unit) {
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -420,16 +671,20 @@ private fun StatusStrip(snapshot: SessionSnapshot, onDiagnostics: () -> Unit) {
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
                     snapshot.lastVerifiedAt?.let {
-                        "last verified ${timeLabel(it)}${if (stale) " (stale)" else ""}"
-                    } ?: "no verified observation yet",
+                        "verified ${timeLabel(it)}${if (stale) " (stale)" else ""}"
+                    } ?: "unverified",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Spacer(modifier = Modifier.weight(1f))
-                TextButton(onClick = onDiagnostics) { Text("Details") }
+                TextButton(
+                    onClick = onDiagnostics,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.heightIn(min = 32.dp),
+                ) { Text("Details", style = MaterialTheme.typography.labelMedium) }
             }
             Text(
-                "Runtime/job: ${statusLabel(snapshot.job.status)} · ${snapshot.job.detail ?: "not observable"}",
+                "Runtime/job: ${statusLabel(snapshot.job.status)} · ${if (desktopViewport) "Desktop viewport" else "Mobile viewport"}",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -439,41 +694,83 @@ private fun StatusStrip(snapshot: SessionSnapshot, onDiagnostics: () -> Unit) {
 
 @Composable
 private fun OverflowMenu(
+    expanded: Boolean,
+    desktopViewport: Boolean,
+    showKeyBar: Boolean,
+    onToggleExpanded: () -> Unit,
+    onToggleViewport: () -> Unit,
+    onToggleKeyBar: () -> Unit,
+    onHideChrome: () -> Unit,
     onDiagnostics: () -> Unit,
     onWebViewBaseline: () -> Unit,
     onOpenChrome: () -> Unit,
     onClearData: () -> Unit,
     onAbout: () -> Unit,
 ) {
-    var expanded by remember { mutableStateOf(false) }
+    var menuOpen by remember { mutableStateOf(false) }
     Box {
-        TextButton(onClick = { expanded = true }) { Text("More") }
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+        TextButton(
+            onClick = { menuOpen = true },
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+            modifier = Modifier.heightIn(min = 36.dp),
+        ) { Text("More") }
+        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+            DropdownMenuItem(
+                text = { Text(if (expanded) "Hide URL & status" else "Show URL & status") },
+                onClick = {
+                    menuOpen = false
+                    onToggleExpanded()
+                },
+            )
+            DropdownMenuItem(
+                text = {
+                    Text(if (desktopViewport) "Switch to mobile layout" else "Switch to desktop layout")
+                },
+                onClick = {
+                    menuOpen = false
+                    onToggleViewport()
+                },
+            )
+            DropdownMenuItem(
+                text = { Text(if (showKeyBar) "Hide key bar" else "Show key bar") },
+                onClick = {
+                    menuOpen = false
+                    onToggleKeyBar()
+                },
+            )
+            DropdownMenuItem(
+                text = { Text("Hide toolbars") },
+                onClick = {
+                    menuOpen = false
+                    onHideChrome()
+                },
+            )
+            HorizontalDivider()
             DropdownMenuItem(
                 text = { Text("Diagnostics & background trial") },
                 onClick = {
-                    expanded = false
+                    menuOpen = false
                     onDiagnostics()
                 },
             )
             DropdownMenuItem(
                 text = { Text("WebView baseline (test only)") },
                 onClick = {
-                    expanded = false
+                    menuOpen = false
                     onWebViewBaseline()
                 },
             )
             DropdownMenuItem(
                 text = { Text("Open in Chrome") },
                 onClick = {
-                    expanded = false
+                    menuOpen = false
                     onOpenChrome()
                 },
             )
             DropdownMenuItem(
                 text = { Text("Clear browsing data") },
                 onClick = {
-                    expanded = false
+                    menuOpen = false
                     onClearData()
                 },
             )
@@ -481,7 +778,7 @@ private fun OverflowMenu(
             DropdownMenuItem(
                 text = { Text("About & limitations") },
                 onClick = {
-                    expanded = false
+                    menuOpen = false
                     onAbout()
                 },
             )
@@ -492,23 +789,44 @@ private fun OverflowMenu(
 @Composable
 private fun BrowserToolbar(
     state: BrowserViewState,
+    popup: PopupViewState?,
+    showKeyBar: Boolean,
     browser: BrowserSessionHolder,
     onReload: () -> Unit,
+    onToggleKeyBar: () -> Unit,
+    onHideChrome: () -> Unit,
     onEnterPip: () -> Unit,
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        ToolbarButton("Back", state.canGoBack) { browser.goBack() }
-        ToolbarButton("Forward", state.canGoForward) { browser.goForward() }
-        ToolbarButton("Reload", true, onReload)
-        ToolbarButton("Stop", state.isLoading) { browser.stopLoading() }
-        ToolbarButton("Home", true) { browser.goHome() }
-        ToolbarButton("PiP", true, onEnterPip)
+    val canGoBack = popup != null || state.canGoBack
+    val canGoForward = popup?.canGoForward ?: state.canGoForward
+    val isLoading = popup?.isLoading ?: state.isLoading
+
+    Surface(color = MaterialTheme.colorScheme.surface) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            ToolbarButton(if (popup != null && !popup.canGoBack) "Close" else "Back", canGoBack) {
+                browser.goBack()
+            }
+            ToolbarButton("Fwd", canGoForward) { browser.goForward() }
+            if (isLoading) {
+                ToolbarButton("Stop", true) { browser.stopLoading() }
+            } else {
+                ToolbarButton("Reload", true, onReload)
+            }
+            if (popup == null) {
+                ToolbarButton("Home", true) { browser.goHome() }
+                ToolbarButton(if (showKeyBar) "Keys✓" else "Keys", true, onToggleKeyBar)
+                ToolbarButton("PiP", true, onEnterPip)
+                ToolbarButton("Full", true, onHideChrome)
+            } else {
+                ToolbarButton("Notebook", true) { browser.closeTopPopup() }
+            }
+        }
     }
 }
 
@@ -521,8 +839,11 @@ private fun ToolbarButton(
     TextButton(
         onClick = onClick,
         enabled = enabled,
-        modifier = Modifier.heightIn(min = 48.dp),
-    ) { Text(label) }
+        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+        modifier = Modifier.heightIn(min = 42.dp),
+    ) {
+        Text(label, style = MaterialTheme.typography.labelLarge)
+    }
 }
 
 @Composable
@@ -543,7 +864,7 @@ private fun KeyboardAccessoryBar(browser: BrowserSessionHolder) {
         browser.sendKey(keyCode, meta(extraShift))
     }
 
-    Surface(color = MaterialTheme.colorScheme.surface) {
+    Surface(color = MaterialTheme.colorScheme.surfaceVariant) {
         Column {
             HorizontalDivider()
             Row(
@@ -553,16 +874,11 @@ private fun KeyboardAccessoryBar(browser: BrowserSessionHolder) {
                     .padding(horizontal = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    "Keys",
-                    style = MaterialTheme.typography.labelSmall,
-                    modifier = Modifier.padding(horizontal = 8.dp),
-                )
                 ToolbarButton("Esc", true) { send(KeyEvent.KEYCODE_ESCAPE) }
                 ToolbarButton("Tab", true) { send(KeyEvent.KEYCODE_TAB) }
-                ToolbarButton("Ctrl", true) { ctrl = !ctrl }
-                ToolbarButton("Alt", true) { alt = !alt }
-                ToolbarButton("Shift", true) { shift = !shift }
+                ToolbarButton(if (ctrl) "Ctrl•" else "Ctrl", true) { ctrl = !ctrl }
+                ToolbarButton(if (alt) "Alt•" else "Alt", true) { alt = !alt }
+                ToolbarButton(if (shift) "Shift•" else "Shift", true) { shift = !shift }
                 ToolbarButton("←", true) { send(KeyEvent.KEYCODE_DPAD_LEFT) }
                 ToolbarButton("→", true) { send(KeyEvent.KEYCODE_DPAD_RIGHT) }
                 ToolbarButton("↑", true) { send(KeyEvent.KEYCODE_DPAD_UP) }
@@ -576,32 +892,41 @@ private fun KeyboardAccessoryBar(browser: BrowserSessionHolder) {
                 ToolbarButton("/", true) { send(KeyEvent.KEYCODE_SLASH) }
                 ToolbarButton("Enter", true) { send(KeyEvent.KEYCODE_ENTER) }
             }
-            Text(
-                "Keys go to the focused web page only. Tap the notebook editor cell first.",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
-            )
         }
     }
 }
 
 @Composable
-private fun CompactImeBar(onDone: () -> Unit) {
+private fun CompactImeBar(
+    popupActive: Boolean,
+    onClosePopup: () -> Unit,
+    onDone: () -> Unit,
+) {
     Surface(color = MaterialTheme.colorScheme.surface) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 4.dp),
+                .padding(horizontal = 12.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                "Form entry · keyboard open",
+                if (popupActive) "Popup form · keyboard open" else "Form entry · keyboard open",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(modifier = Modifier.weight(1f))
-            TextButton(onClick = onDone) { Text("Done") }
+            if (popupActive) {
+                TextButton(
+                    onClick = onClosePopup,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.heightIn(min = 36.dp),
+                ) { Text("Close") }
+            }
+            TextButton(
+                onClick = onDone,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                modifier = Modifier.heightIn(min = 36.dp),
+            ) { Text("Done") }
         }
     }
 }
@@ -611,12 +936,12 @@ private fun AuthBanner(onOpenChrome: () -> Unit, onWebViewBaseline: () -> Unit) 
     Card(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(12.dp),
+            .padding(horizontal = 8.dp, vertical = 6.dp),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.primaryContainer,
         ),
     ) {
-        Column(modifier = Modifier.padding(12.dp)) {
+        Column(modifier = Modifier.padding(10.dp)) {
             Text(
                 "Sign-in needs verification",
                 style = MaterialTheme.typography.titleSmall,
@@ -624,13 +949,20 @@ private fun AuthBanner(onOpenChrome: () -> Unit, onWebViewBaseline: () -> Unit) 
             )
             Text(
                 "A Google sign-in page is open. Embedded-browser sign-in may be blocked by " +
-                    "Google policy. Compare with the supported Chrome flow before treating " +
-                    "this as a product failure.",
+                    "Google policy. Compare with Chrome before treating this as a product failure.",
                 style = MaterialTheme.typography.bodySmall,
             )
             Row {
-                TextButton(onClick = onOpenChrome) { Text("Open in Chrome") }
-                TextButton(onClick = onWebViewBaseline) { Text("WebView baseline") }
+                TextButton(
+                    onClick = onOpenChrome,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.heightIn(min = 34.dp),
+                ) { Text("Open in Chrome") }
+                TextButton(
+                    onClick = onWebViewBaseline,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.heightIn(min = 34.dp),
+                ) { Text("WebView baseline") }
             }
         }
     }
@@ -641,20 +973,28 @@ private fun ErrorBanner(onReload: () -> Unit, onOpenChrome: () -> Unit) {
     Card(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(12.dp),
+            .padding(horizontal = 8.dp, vertical = 6.dp),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.errorContainer,
         ),
     ) {
-        Column(modifier = Modifier.padding(12.dp)) {
+        Column(modifier = Modifier.padding(10.dp)) {
             Text("Browser error", fontWeight = FontWeight.SemiBold)
             Text(
                 "The page is not verified. Reload is user-initiated; no cells are run automatically.",
                 style = MaterialTheme.typography.bodySmall,
             )
             Row {
-                TextButton(onClick = onReload) { Text("Reload") }
-                TextButton(onClick = onOpenChrome) { Text("Open in Chrome") }
+                TextButton(
+                    onClick = onReload,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.heightIn(min = 34.dp),
+                ) { Text("Reload") }
+                TextButton(
+                    onClick = onOpenChrome,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.heightIn(min = 34.dp),
+                ) { Text("Open in Chrome") }
             }
         }
     }
@@ -665,19 +1005,23 @@ private fun OfflineBanner(onRetry: () -> Unit) {
     Card(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(12.dp),
+            .padding(horizontal = 8.dp, vertical = 6.dp),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceVariant,
         ),
     ) {
-        Column(modifier = Modifier.padding(12.dp)) {
+        Column(modifier = Modifier.padding(10.dp)) {
             Text("Offline — session preserved", fontWeight = FontWeight.SemiBold)
             Text(
                 "The app is not reloading automatically. When the validated network returns, " +
                     "the existing page may reconnect on its own.",
                 style = MaterialTheme.typography.bodySmall,
             )
-            TextButton(onClick = onRetry) { Text("Reload now") }
+            TextButton(
+                onClick = onRetry,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                modifier = Modifier.heightIn(min = 34.dp),
+            ) { Text("Reload now") }
         }
     }
 }
@@ -744,6 +1088,14 @@ private fun JsPromptDialog(
             }
         },
     )
+}
+
+private fun compactUrlLabel(url: String): String {
+    if (url.isBlank() || url == "about:blank") return "about:blank"
+    val origin = Urls.originOf(url)?.removePrefix("https://")?.removePrefix("http://")
+        ?: return url
+    val path = Urls.pathOf(url).orEmpty().takeIf { it != "/" }.orEmpty()
+    return origin + path
 }
 
 private fun statusLabel(status: SessionStatus): String = when (status) {

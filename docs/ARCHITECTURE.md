@@ -53,8 +53,12 @@ Guarantees:
   credentials in the URL, and non-443 ports are rejected with a user-visible message.
 - External intents (`VIEW`) and shared text (`SEND`) are restricted to
   `colab.research.google.com` and `drive.google.com`; a share cannot force an arbitrary page.
-- Popups are allowed only if the target passes the HTTPS check, and load into the existing session
-  (no hidden second session).
+- Popups (`window.open` / `target="_blank"`, required for Drive mount and OAuth flows) open in a
+  transient child `GeckoSession` (returned unopened from `onNewSession` so GeckoView preserves
+  `window.opener` and `window.close()`). The parent notebook session stays open and intact, and
+  `onCloseRequest` (or the popup Close / Back button) closes the popup and restores the notebook
+  immediately. Empty/`about:blank` initial popup targets are allowed, while every actual navigation
+  inside the popup still enforces the HTTPS-only check. Up to 4 nested popups are allowed.
 - TLS errors are recorded and surfaced; no certificate bypass path exists.
 - HTTP auth prompts are dismissed; no credentials are collected.
 
@@ -92,13 +96,22 @@ full notebook URLs.
 
 ## UI structure
 
-- `WorkspaceRoute`: top bar, URL bar, status strip, banners, browser surface, toolbar, key bar.
-- When the IME is visible, the URL bar, status strip, banners, toolbar, and key bar are hidden and a
-  compact one-line bar with **Done** remains. This gives the web form the screen; it was added after
-  observing that the Android keyboard otherwise covered Google’s sign-in form.
+- `WorkspaceRoute`: compact single-row top bar (tappable URL pill + status dot + `More`),
+  browser surface, compact bottom toolbar (`Back`, `Fwd`, `Reload`/`Stop`, `Home`, `Keys`, `PiP`,
+  `Full`). Expanding the top pill reveals the full URL bar and full `StatusStrip` (`Browser`,
+  `verified`, `Runtime/job: UNKNOWN`).
+- While a popup session is active (e.g. Google OAuth / Drive mount), a distinct popup header bar
+  shows the popup origin/title and a **Close** button to return directly to the live notebook.
+- The keyboard accessory bar is collapsed by default and toggled via **Keys**.
+- **Full** / **Hide toolbars** hides app chrome until the user taps **Controls**.
+- Viewport mode defaults to responsive mobile layout (`VIEWPORT_MODE_MOBILE`) with desktop UA
+  (`USER_AGENT_MODE_DESKTOP`) so Colab does not shrink to a desktop canvas with sidebars on phones;
+  users can toggle desktop/mobile layout from **More**.
+- When the IME is visible, the top chrome, banners, toolbar, and key bar are hidden and a
+  compact one-line bar with **Done** (and **Close** if in a popup) remains.
 - PiP/fullscreen renders only the browser surface (plus an exit control in fullscreen).
-- Toolbar actions: Back, Forward, Reload (confirmation), Stop, Home, PiP.
-- Reload always requires confirmation because job state is unknown.
+- Reload on the main notebook always requires confirmation because job state is unknown; popup
+  reload reloads only the popup without affecting the notebook.
 - Keyboard accessory bar sends keys only to the focused GeckoView; it warns when the page is not
   focused.
 

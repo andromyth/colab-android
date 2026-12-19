@@ -69,6 +69,15 @@ data class PendingJsPrompt(
     enum class Kind { ALERT, CONFIRM, TEXT, BEFORE_UNLOAD }
 }
 
+data class PopupViewState(
+    val url: String = "",
+    val title: String? = null,
+    val canGoBack: Boolean = false,
+    val canGoForward: Boolean = false,
+    val isLoading: Boolean = false,
+    val depth: Int = 1,
+)
+
 data class BrowserViewState(
     val session: SessionSnapshot,
     val currentUrl: String = UrlPolicy.COLAB_HOME,
@@ -78,6 +87,8 @@ data class BrowserViewState(
     val isLoading: Boolean = false,
     val isFullScreen: Boolean = false,
     val isForeground: Boolean = false,
+    val desktopViewport: Boolean = false,
+    val popup: PopupViewState? = null,
     val pendingFilePrompt: PendingFilePrompt? = null,
     val pendingDownload: PendingDownload? = null,
     val pendingJsPrompt: PendingJsPrompt? = null,
@@ -105,19 +116,32 @@ class BrowserSessionHolder(
     private val _state = MutableStateFlow(BrowserViewState(session = stateMachine.current()))
     val state: StateFlow<BrowserViewState> = _state.asStateFlow()
 
+    private class PopupEntry(
+        val session: GeckoSession,
+        var url: String,
+        var title: String? = null,
+        var canGoBack: Boolean = false,
+        var canGoForward: Boolean = false,
+        var isLoading: Boolean = false,
+    )
+
     private var session: GeckoSession? = null
+    private val popupSessions = ArrayList<PopupEntry>()
     private var currentView: WeakReference<GeckoView>? = null
     private var currentUrl: String = UrlPolicy.COLAB_HOME
     private var foreground = false
+    private var desktopViewport: Boolean = prefs.getBoolean(KEY_DESKTOP_VIEWPORT, false)
 
     @Volatile
     private var pendingFilePrompt: PendingFilePrompt? = null
+    private var pendingFilePromptOwner: GeckoSession? = null
 
     @Volatile
     private var pendingDownload: PendingDownload? = null
 
     @Volatile
     private var pendingJsPrompt: PendingJsPrompt? = null
+    private var pendingJsPromptOwner: GeckoSession? = null
 
     private val runtime: GeckoRuntime by lazy {
         val settings = GeckoRuntimeSettings.Builder()
@@ -144,18 +168,14 @@ class BrowserSessionHolder(
 
         val settings = GeckoSessionSettings.Builder()
             .userAgentMode(GeckoSessionSettings.USER_AGENT_MODE_DESKTOP)
-            .viewportMode(GeckoSessionSettings.VIEWPORT_MODE_DESKTOP)
+            .viewportMode(viewportModeFor(desktopViewport))
             .suspendMediaWhenInactive(false)
             .allowJavascript(true)
             .useTrackingProtection(false)
             .build()
 
         val newSession = GeckoSession(settings)
-        newSession.setNavigationDelegate(navigationDelegate)
-        newSession.setProgressDelegate(progressDelegate)
-        newSession.setContentDelegate(contentDelegate)
-        newSession.setPromptDelegate(promptDelegate)
-        newSession.setPermissionDelegate(permissionDelegate)
+        attachDelegates(newSession)
         newSession.open(runtime)
         session = newSession
 
@@ -171,18 +191,24 @@ class BrowserSessionHolder(
 
         currentUrl = initial
         stateMachine.onProcessRestored(restoredUrl, restoredVerified)
-        _state.update { it.copy(currentUrl = initial, session = stateMachine.current()) }
+        _state.update {
+            it.copy(
+                currentUrl = initial,
+                session = stateMachine.current(),
+                desktopViewport = desktopViewport,
+            )
+        }
 
         diagnostics.record(
             "session_opened",
-            "engine=GeckoView initial_origin=${Urls.originOf(initial)} desktop=true",
+            "engine=GeckoView initial_origin=${Urls.originOf(initial)} desktop_ua=true desktop_viewport=$desktopViewport",
         )
         newSession.loadUri(initial)
         return newSession
     }
 
     fun attach(view: GeckoView) {
-        val active = ensureSession()
+        val active = activeSession()
         currentView = WeakReference(view)
         if (view.session !== active) {
             view.setSession(active)
@@ -192,7 +218,8 @@ class BrowserSessionHolder(
 
     fun detach(view: GeckoView) {
         if (currentView?.get() === view) currentView = null
-        if (view.session === session) {
+        val attached = view.session
+        if (attached != null && (attached === session || popupSessions.any { it.session === attached })) {
             view.releaseSession()
         }
     }
@@ -264,11 +291,25 @@ class BrowserSessionHolder(
     }
 
     fun goBack() {
+        val topPopup = popupSessions.lastOrNull()
+        if (topPopup != null) {
+            if (topPopup.canGoBack) {
+                topPopup.session.goBack()
+            } else {
+                closePopup(topPopup.session, "back")
+            }
+            return
+        }
         session?.goBack()
     }
 
     fun goForward() {
-        session?.goForward()
+        val topPopup = popupSessions.lastOrNull()
+        if (topPopup != null) {
+            topPopup.session.goForward()
+        } else {
+            session?.goForward()
+        }
     }
 
     fun reload() {
@@ -276,16 +317,43 @@ class BrowserSessionHolder(
         session?.reload()
     }
 
+    fun reloadPopup() {
+        val topPopup = popupSessions.lastOrNull() ?: return
+        diagnostics.record("popup_reload", "origin=${Urls.originOf(topPopup.url) ?: "blank"}")
+        topPopup.session.reload()
+    }
+
     fun stopLoading() {
-        session?.stop()
+        val topPopup = popupSessions.lastOrNull()
+        if (topPopup != null) {
+            topPopup.session.stop()
+        } else {
+            session?.stop()
+        }
+    }
+
+    fun closeTopPopup() {
+        val topPopup = popupSessions.lastOrNull() ?: return
+        closePopup(topPopup.session, "user")
+    }
+
+    fun setDesktopViewport(enabled: Boolean) {
+        if (desktopViewport == enabled) return
+        desktopViewport = enabled
+        prefs.edit().putBoolean(KEY_DESKTOP_VIEWPORT, enabled).apply()
+        session?.settings?.viewportMode = viewportModeFor(enabled)
+        popupSessions.forEach { it.session.settings.viewportMode = viewportModeFor(enabled) }
+        diagnostics.record("viewport_mode_changed", "desktop=$enabled")
+        _state.update { it.copy(desktopViewport = enabled) }
     }
 
     fun exitFullScreen() {
-        session?.exitFullScreen()
+        activeSession().exitFullScreen()
         _state.update { it.copy(isFullScreen = false) }
     }
 
     fun goHome() {
+        closeAllPopups("home")
         loadChecked(UrlPolicy.COLAB_HOME)
     }
 
@@ -319,6 +387,7 @@ class BrowserSessionHolder(
         val pending = pendingFilePrompt
         if (pending?.requestId != requestId) return null
         pendingFilePrompt = null
+        pendingFilePromptOwner = null
         publish()
         return pending
     }
@@ -327,6 +396,7 @@ class BrowserSessionHolder(
         val pending = pendingFilePrompt
         if (pending?.requestId != requestId) return
         pendingFilePrompt = null
+        pendingFilePromptOwner = null
         runCatching {
             pending.result.complete(pending.prompt.confirm(app, uris))
         }.onFailure {
@@ -340,6 +410,7 @@ class BrowserSessionHolder(
         val pending = pendingFilePrompt
         if (pending?.requestId != requestId) return
         pendingFilePrompt = null
+        pendingFilePromptOwner = null
         pending.result.complete(pending.prompt.dismiss())
         publish()
     }
@@ -381,6 +452,7 @@ class BrowserSessionHolder(
         val pending = pendingJsPrompt
         if (pending?.requestId != requestId) return
         pendingJsPrompt = null
+        pendingJsPromptOwner = null
         val response = when (pending.kind) {
             PendingJsPrompt.Kind.ALERT -> pending.prompt.dismiss()
             PendingJsPrompt.Kind.CONFIRM ->
@@ -401,6 +473,7 @@ class BrowserSessionHolder(
         val pending = pendingJsPrompt
         if (pending?.requestId != requestId) return
         pendingJsPrompt = null
+        pendingJsPromptOwner = null
         val response = when (pending.kind) {
             PendingJsPrompt.Kind.BEFORE_UNLOAD ->
                 (pending.prompt as GeckoSession.PromptDelegate.BeforeUnloadPrompt)
@@ -423,9 +496,142 @@ class BrowserSessionHolder(
     fun currentOrigin(): String? = Urls.originOf(currentUrl)
 
     private fun loadChecked(url: String) {
+        closeAllPopups("navigate")
         currentUrl = url
         _state.update { it.copy(currentUrl = url) }
         ensureSession().loadUri(url)
+    }
+
+    private fun activeSession(): GeckoSession = popupSessions.lastOrNull()?.session ?: ensureSession()
+
+    private fun attachDelegates(target: GeckoSession) {
+        target.setNavigationDelegate(navigationDelegate)
+        target.setProgressDelegate(progressDelegate)
+        target.setContentDelegate(contentDelegate)
+        target.setPromptDelegate(promptDelegate)
+        target.setPermissionDelegate(permissionDelegate)
+    }
+
+    private fun viewportModeFor(desktop: Boolean): Int =
+        if (desktop) {
+            GeckoSessionSettings.VIEWPORT_MODE_DESKTOP
+        } else {
+            GeckoSessionSettings.VIEWPORT_MODE_MOBILE
+        }
+
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
+
+    private fun openPopupSession(initialUri: String): GeckoSession {
+        val popupSettings = GeckoSessionSettings.Builder()
+            .userAgentMode(GeckoSessionSettings.USER_AGENT_MODE_DESKTOP)
+            .viewportMode(viewportModeFor(desktopViewport))
+            .suspendMediaWhenInactive(false)
+            .allowJavascript(true)
+            .useTrackingProtection(false)
+            .build()
+
+        // GeckoView requires onNewSession to return a freshly constructed,
+        // unopened GeckoSession so it can attach window.opener and load the
+        // target URI without destroying the parent notebook session.
+        val popup = GeckoSession(popupSettings)
+        attachDelegates(popup)
+        val entry = PopupEntry(
+            session = popup,
+            url = if (initialUri.isEmpty()) "about:blank" else initialUri,
+        )
+        popupSessions.add(entry)
+        runOnMain {
+            currentView?.get()?.let { view ->
+                if (view.session !== popup) {
+                    view.setSession(popup)
+                }
+            }
+        }
+        diagnostics.record(
+            "popup_opened",
+            "origin=${Urls.originOf(entry.url) ?: "blank"} depth=${popupSessions.size}",
+        )
+        publish()
+        return popup
+    }
+
+    private fun closePopup(target: GeckoSession, reason: String) {
+        runOnMain {
+            val index = popupSessions.indexOfFirst { it.session === target }
+            if (index == -1) return@runOnMain
+            val removed = popupSessions.removeAt(index)
+            dismissPromptsFor(removed.session)
+            val next = popupSessions.lastOrNull()?.session ?: session
+            currentView?.get()?.let { view ->
+                if (view.session === removed.session) {
+                    if (next != null) {
+                        view.setSession(next)
+                    } else {
+                        view.releaseSession()
+                    }
+                }
+            }
+            runCatching {
+                if (removed.session.isOpen) {
+                    removed.session.close()
+                }
+            }
+            diagnostics.record("popup_closed", "reason=$reason depth=${popupSessions.size}")
+            publish()
+        }
+    }
+
+    private fun closeAllPopups(reason: String) {
+        runOnMain {
+            val entries = popupSessions.toList().asReversed()
+            entries.forEach { closePopup(it.session, reason) }
+        }
+    }
+
+    private fun dismissPromptsFor(owner: GeckoSession) {
+        if (pendingJsPromptOwner === owner) {
+            pendingJsPrompt?.let { pending ->
+                pendingJsPrompt = null
+                pendingJsPromptOwner = null
+                runCatching {
+                    val response = when (pending.kind) {
+                        PendingJsPrompt.Kind.BEFORE_UNLOAD ->
+                            (pending.prompt as GeckoSession.PromptDelegate.BeforeUnloadPrompt)
+                                .confirm(AllowOrDeny.DENY)
+                        else -> pending.prompt.dismiss()
+                    }
+                    pending.result.complete(response)
+                }
+            }
+        }
+        if (pendingFilePromptOwner === owner) {
+            pendingFilePrompt?.let { pending ->
+                pendingFilePrompt = null
+                pendingFilePromptOwner = null
+                runCatching { pending.result.complete(pending.prompt.dismiss()) }
+            }
+        }
+    }
+
+    private fun findPopup(target: GeckoSession): PopupEntry? =
+        popupSessions.firstOrNull { it.session === target }
+
+    private fun popupViewState(): PopupViewState? {
+        val top = popupSessions.lastOrNull() ?: return null
+        return PopupViewState(
+            url = top.url,
+            title = top.title,
+            canGoBack = top.canGoBack,
+            canGoForward = top.canGoForward,
+            isLoading = top.isLoading,
+            depth = popupSessions.size,
+        )
     }
 
     private fun onNetworkChanged(validated: Boolean) {
@@ -448,6 +654,8 @@ class BrowserSessionHolder(
             it.copy(
                 session = stateMachine.current(),
                 currentUrl = currentUrl,
+                desktopViewport = desktopViewport,
+                popup = popupViewState(),
                 pendingFilePrompt = pendingFilePrompt,
                 pendingDownload = pendingDownload,
                 pendingJsPrompt = pendingJsPrompt,
@@ -471,18 +679,39 @@ class BrowserSessionHolder(
             hasUserGesture: Boolean,
         ) {
             if (url == null) return
-            currentUrl = url
-            stateMachine.recordLocation(url)
-            saveLastUrl(verified = false)
-            _state.update { it.copy(currentUrl = url, session = stateMachine.current()) }
+            if (session === this@BrowserSessionHolder.session) {
+                currentUrl = url
+                stateMachine.recordLocation(url)
+                saveLastUrl(verified = false)
+                _state.update { it.copy(currentUrl = url, session = stateMachine.current()) }
+            } else {
+                findPopup(session)?.let { entry ->
+                    entry.url = url
+                    publish()
+                }
+            }
         }
 
         override fun onCanGoBack(session: GeckoSession, canGoBack: Boolean) {
-            _state.update { it.copy(canGoBack = canGoBack) }
+            if (session === this@BrowserSessionHolder.session) {
+                _state.update { it.copy(canGoBack = canGoBack) }
+            } else {
+                findPopup(session)?.let { entry ->
+                    entry.canGoBack = canGoBack
+                    publish()
+                }
+            }
         }
 
         override fun onCanGoForward(session: GeckoSession, canGoForward: Boolean) {
-            _state.update { it.copy(canGoForward = canGoForward) }
+            if (session === this@BrowserSessionHolder.session) {
+                _state.update { it.copy(canGoForward = canGoForward) }
+            } else {
+                findPopup(session)?.let { entry ->
+                    entry.canGoForward = canGoForward
+                    publish()
+                }
+            }
         }
 
         override fun onLoadRequest(
@@ -503,12 +732,14 @@ class BrowserSessionHolder(
             session: GeckoSession,
             uri: String,
         ): GeckoResult<GeckoSession>? {
-            return when (val check = UrlPolicy.forTopLevelNavigation(uri)) {
+            return when (val check = UrlPolicy.forPopupRequest(uri)) {
                 is Urls.Check.Valid -> {
-                    // Phase 1 has no tab strip. A popup target is loaded in the
-                    // existing session rather than creating a hidden second one.
-                    mainHandler.post { loadChecked(check.url) }
-                    GeckoResult.fromValue(null)
+                    if (popupSessions.size >= MAX_POPUPS) {
+                        diagnostics.record("popup_blocked", "popup_limit_reached")
+                        publishMessage("Too many popup windows are open. Close the current popup first.")
+                        return GeckoResult.fromValue(null)
+                    }
+                    GeckoResult.fromValue(openPopupSession(check.url))
                 }
                 is Urls.Check.Invalid -> {
                     diagnostics.record("popup_blocked", check.reason)
@@ -524,12 +755,23 @@ class BrowserSessionHolder(
             error: org.mozilla.geckoview.WebRequestError,
         ): GeckoResult<String>? {
             val origin = uri?.let { Urls.originOf(it) }
-            diagnostics.record(
-                "load_error",
-                "category=${error.category} code=${error.code} origin=${origin ?: "unknown"}",
-            )
-            stateMachine.onPageStop(false)
-            _state.update { it.copy(isLoading = false, session = stateMachine.current()) }
+            if (session === this@BrowserSessionHolder.session) {
+                diagnostics.record(
+                    "load_error",
+                    "category=${error.category} code=${error.code} origin=${origin ?: "unknown"}",
+                )
+                stateMachine.onPageStop(false)
+                _state.update { it.copy(isLoading = false, session = stateMachine.current()) }
+            } else {
+                diagnostics.record(
+                    "popup_load_error",
+                    "category=${error.category} code=${error.code} origin=${origin ?: "unknown"}",
+                )
+                findPopup(session)?.let { entry ->
+                    entry.isLoading = false
+                    publish()
+                }
+            }
             publishMessage("The page could not load (error ${error.code}). TLS errors are not bypassed.")
             return null
         }
@@ -537,31 +779,52 @@ class BrowserSessionHolder(
 
     private val progressDelegate = object : GeckoSession.ProgressDelegate {
         override fun onPageStart(session: GeckoSession, url: String) {
-            currentUrl = url
-            stateMachine.onPageStart(url)
-            _state.update {
-                it.copy(
-                    currentUrl = url,
-                    isLoading = true,
-                    session = stateMachine.current(),
-                )
+            if (session === this@BrowserSessionHolder.session) {
+                currentUrl = url
+                stateMachine.onPageStart(url)
+                _state.update {
+                    it.copy(
+                        currentUrl = url,
+                        isLoading = true,
+                        session = stateMachine.current(),
+                    )
+                }
+                diagnostics.record("page_start", "origin=${Urls.originOf(url)}")
+            } else {
+                findPopup(session)?.let { entry ->
+                    entry.url = url
+                    entry.isLoading = true
+                    publish()
+                }
+                diagnostics.record("popup_page_start", "origin=${Urls.originOf(url) ?: "blank"}")
             }
-            diagnostics.record("page_start", "origin=${Urls.originOf(url)}")
         }
 
         override fun onPageStop(session: GeckoSession, success: Boolean) {
-            stateMachine.onPageStop(success)
-            _state.update {
-                it.copy(
-                    isLoading = false,
-                    session = stateMachine.current(),
+            if (session === this@BrowserSessionHolder.session) {
+                stateMachine.onPageStop(success)
+                _state.update {
+                    it.copy(
+                        isLoading = false,
+                        session = stateMachine.current(),
+                    )
+                }
+                saveLastUrl(verified = success)
+                diagnostics.record(
+                    "page_stop",
+                    "success=$success origin=${Urls.originOf(currentUrl)}",
+                )
+            } else {
+                val entry = findPopup(session)
+                if (entry != null) {
+                    entry.isLoading = false
+                    publish()
+                }
+                diagnostics.record(
+                    "popup_page_stop",
+                    "success=$success origin=${entry?.url?.let { Urls.originOf(it) } ?: "blank"}",
                 )
             }
-            saveLastUrl(verified = success)
-            diagnostics.record(
-                "page_stop",
-                "success=$success origin=${Urls.originOf(currentUrl)}",
-            )
         }
 
         override fun onSecurityChange(
@@ -577,7 +840,14 @@ class BrowserSessionHolder(
 
     private val contentDelegate = object : GeckoSession.ContentDelegate {
         override fun onTitleChange(session: GeckoSession, title: String?) {
-            _state.update { it.copy(pageTitle = title) }
+            if (session === this@BrowserSessionHolder.session) {
+                _state.update { it.copy(pageTitle = title) }
+            } else {
+                findPopup(session)?.let { entry ->
+                    entry.title = title
+                    publish()
+                }
+            }
         }
 
         override fun onFullScreen(session: GeckoSession, fullScreen: Boolean) {
@@ -585,7 +855,11 @@ class BrowserSessionHolder(
         }
 
         override fun onCloseRequest(session: GeckoSession) {
-            publishMessage("The page requested to close the workspace tab.")
+            if (findPopup(session) != null) {
+                closePopup(session, "window_close")
+            } else {
+                publishMessage("The page requested to close the workspace tab.")
+            }
         }
 
         override fun onExternalResponse(session: GeckoSession, response: WebResponse) {
@@ -622,6 +896,12 @@ class BrowserSessionHolder(
         }
 
         override fun onCrash(session: GeckoSession) {
+            if (findPopup(session) != null) {
+                diagnostics.record("popup_renderer_crash", "state=content_process_crashed")
+                closePopup(session, "renderer_crash")
+                publishMessage("The popup window crashed. Returned to your notebook.")
+                return
+            }
             diagnostics.record("renderer_crash", "state=content_process_crashed")
             stateMachine.onRendererCrash("crashed")
             _state.update { it.copy(session = stateMachine.current()) }
@@ -629,6 +909,12 @@ class BrowserSessionHolder(
         }
 
         override fun onKill(session: GeckoSession) {
+            if (findPopup(session) != null) {
+                diagnostics.record("popup_renderer_kill", "state=content_process_killed")
+                closePopup(session, "renderer_kill")
+                publishMessage("The popup window was stopped by the system. Returned to your notebook.")
+                return
+            }
             diagnostics.record("renderer_kill", "state=content_process_killed")
             stateMachine.onRendererCrash("killed")
             _state.update { it.copy(session = stateMachine.current()) }
@@ -653,6 +939,7 @@ class BrowserSessionHolder(
                 prompt = prompt,
                 result = result,
             )
+            pendingFilePromptOwner = session
             diagnostics.record("file_prompt", "type=${prompt.type}")
             publish()
             return result
@@ -663,6 +950,7 @@ class BrowserSessionHolder(
             prompt: GeckoSession.PromptDelegate.AlertPrompt,
         ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> {
             return holdJsPrompt(
+                owner = session,
                 kind = PendingJsPrompt.Kind.ALERT,
                 prompt = prompt,
                 title = prompt.title,
@@ -676,6 +964,7 @@ class BrowserSessionHolder(
             prompt: GeckoSession.PromptDelegate.ButtonPrompt,
         ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> {
             return holdJsPrompt(
+                owner = session,
                 kind = PendingJsPrompt.Kind.CONFIRM,
                 prompt = prompt,
                 title = prompt.title,
@@ -689,6 +978,7 @@ class BrowserSessionHolder(
             prompt: GeckoSession.PromptDelegate.TextPrompt,
         ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> {
             return holdJsPrompt(
+                owner = session,
                 kind = PendingJsPrompt.Kind.TEXT,
                 prompt = prompt,
                 title = prompt.title,
@@ -702,6 +992,7 @@ class BrowserSessionHolder(
             prompt: GeckoSession.PromptDelegate.BeforeUnloadPrompt,
         ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> {
             return holdJsPrompt(
+                owner = session,
                 kind = PendingJsPrompt.Kind.BEFORE_UNLOAD,
                 prompt = prompt,
                 title = prompt.title,
@@ -714,8 +1005,7 @@ class BrowserSessionHolder(
             session: GeckoSession,
             prompt: GeckoSession.PromptDelegate.PopupPrompt,
         ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse>? {
-            val allowed = prompt.targetUri
-                ?.let { UrlPolicy.forTopLevelNavigation(it) is Urls.Check.Valid } == true
+            val allowed = UrlPolicy.forPopupRequest(prompt.targetUri) is Urls.Check.Valid
             diagnostics.record("popup_prompt", "allowed=$allowed")
             return GeckoResult.fromValue(
                 prompt.confirm(if (allowed) AllowOrDeny.ALLOW else AllowOrDeny.DENY)
@@ -731,6 +1021,7 @@ class BrowserSessionHolder(
         }
 
         private fun holdJsPrompt(
+            owner: GeckoSession,
             kind: PendingJsPrompt.Kind,
             prompt: GeckoSession.PromptDelegate.BasePrompt,
             title: String?,
@@ -750,6 +1041,7 @@ class BrowserSessionHolder(
                 prompt = prompt,
                 result = result,
             )
+            pendingJsPromptOwner = owner
             publish()
             return result
         }
@@ -788,6 +1080,8 @@ class BrowserSessionHolder(
     private companion object {
         const val KEY_LAST_URL = "last_url"
         const val KEY_LAST_VERIFIED = "last_verified_at"
+        const val KEY_DESKTOP_VIEWPORT = "desktop_viewport"
+        const val MAX_POPUPS = 4
     }
 }
 

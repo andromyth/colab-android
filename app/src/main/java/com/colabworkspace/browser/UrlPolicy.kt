@@ -21,6 +21,18 @@ object UrlPolicy {
 
     fun forTopLevelNavigation(raw: String): Urls.Check = Urls.checkHttps(raw)
 
+    /**
+     * Popups (e.g. OAuth flows) frequently call `window.open("")` or
+     * `window.open("about:blank")` and navigate asynchronously afterwards.
+     * Every actual navigation inside the popup still passes through
+     * [forTopLevelNavigation].
+     */
+    fun forPopupRequest(raw: String?): Urls.Check {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return Urls.Check.Valid("about:blank", "")
+        return forTopLevelNavigation(trimmed)
+    }
+
     fun forExternalIntent(raw: String): Urls.Check = Urls.checkDeepLink(raw, TRUSTED_DEEP_LINK_HOSTS)
 
     fun forSharedText(text: String): Urls.Check {

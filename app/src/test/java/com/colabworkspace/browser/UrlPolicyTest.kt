@@ -70,4 +70,24 @@ class UrlPolicyTest {
         assertTrue(!UrlPolicy.isTrustedHost("colab.research.google.com.evil.example"))
         assertTrue(!UrlPolicy.isTrustedHost(null))
     }
+
+    @Test
+    fun `popup requests allow empty and about blank for delayed oauth redirects`() {
+        assertEquals("about:blank", (UrlPolicy.forPopupRequest("") as Urls.Check.Valid).url)
+        assertEquals("about:blank", (UrlPolicy.forPopupRequest(null) as Urls.Check.Valid).url)
+        assertEquals("about:blank", (UrlPolicy.forPopupRequest("about:blank") as Urls.Check.Valid).url)
+    }
+
+    @Test
+    fun `popup requests allow https and reject non https`() {
+        assertTrue(
+            UrlPolicy.forPopupRequest("https://accounts.google.com/o/oauth2/v2/auth") is Urls.Check.Valid,
+        )
+        assertTrue(
+            UrlPolicy.forPopupRequest("http://accounts.google.com/o/oauth2/v2/auth") is Urls.Check.Invalid,
+        )
+        assertTrue(
+            UrlPolicy.forPopupRequest("javascript:alert(1)") is Urls.Check.Invalid,
+        )
+    }
 }
