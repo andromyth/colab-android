@@ -123,6 +123,7 @@ class BrowserSessionHolder(
         var canGoBack: Boolean = false,
         var canGoForward: Boolean = false,
         var isLoading: Boolean = false,
+        var isAuth: Boolean = false,
     )
 
     private var session: GeckoSession? = null
@@ -352,11 +353,6 @@ class BrowserSessionHolder(
         _state.update { it.copy(isFullScreen = false) }
     }
 
-    fun goHome() {
-        closeAllPopups("home")
-        loadChecked(UrlPolicy.COLAB_HOME)
-    }
-
     fun clearBrowsingData(onComplete: (Boolean) -> Unit) {
         runtime.storageController.clearData(StorageController.ClearFlags.ALL).accept(
             {
@@ -527,7 +523,7 @@ class BrowserSessionHolder(
         }
     }
 
-    private fun openPopupSession(initialUri: String): GeckoSession {
+    private fun openPopupSession(initialUri: String, loadImmediately: Boolean = false): GeckoSession {
         val popupSettings = GeckoSessionSettings.Builder()
             .userAgentMode(GeckoSessionSettings.USER_AGENT_MODE_DESKTOP)
             .viewportMode(viewportModeFor(desktopViewport))
@@ -538,14 +534,22 @@ class BrowserSessionHolder(
 
         // GeckoView requires onNewSession to return a freshly constructed,
         // unopened GeckoSession so it can attach window.opener and load the
-        // target URI without destroying the parent notebook session.
+        // target URI without destroying the parent notebook session. When we
+        // intercept a main-frame navigation ourselves (loadImmediately = true)
+        // there is no onNewSession callback, so we open and load it here.
         val popup = GeckoSession(popupSettings)
         attachDelegates(popup)
+        val url = if (initialUri.isEmpty()) "about:blank" else initialUri
         val entry = PopupEntry(
             session = popup,
-            url = if (initialUri.isEmpty()) "about:blank" else initialUri,
+            url = url,
+            isAuth = Urls.originOf(url) == AUTH_ORIGIN,
         )
         popupSessions.add(entry)
+        if (loadImmediately) {
+            popup.open(runtime)
+            popup.loadUri(url)
+        }
         runOnMain {
             currentView?.get()?.let { view ->
                 if (view.session !== popup) {
@@ -555,7 +559,7 @@ class BrowserSessionHolder(
         }
         diagnostics.record(
             "popup_opened",
-            "origin=${Urls.originOf(entry.url) ?: "blank"} depth=${popupSessions.size}",
+            "origin=${Urls.originOf(entry.url) ?: "blank"} depth=${popupSessions.size} auth=${entry.isAuth}",
         )
         publish()
         return popup
@@ -687,6 +691,21 @@ class BrowserSessionHolder(
             } else {
                 findPopup(session)?.let { entry ->
                     entry.url = url
+                    val origin = Urls.originOf(url)
+                    if (origin == AUTH_ORIGIN) entry.isAuth = true
+                    // When Google sign-in / Drive mount completes, the auth popup
+                    // is redirected back to Colab. Close the popup and reload the
+                    // main notebook silently so it picks up the new auth cookies.
+                    // The main session is never navigated away, so Home/Back stay
+                    // inside the Colab notebook.
+                    if (origin == COLAB_ORIGIN && entry.isAuth) {
+                        mainHandler.post {
+                            if (findPopup(session) != null) {
+                                closePopup(session, "signin_complete")
+                                this@BrowserSessionHolder.session?.reload()
+                            }
+                        }
+                    }
                     publish()
                 }
             }
@@ -719,7 +738,20 @@ class BrowserSessionHolder(
             request: GeckoSession.NavigationDelegate.LoadRequest,
         ): GeckoResult<AllowOrDeny>? {
             return when (val check = UrlPolicy.forTopLevelNavigation(request.uri)) {
-                is Urls.Check.Valid -> GeckoResult.allow()
+                is Urls.Check.Valid -> {
+                    // Open Google sign-in / Drive mount consent in a separate popup
+                    // tab so the main Colab session is never navigated away from the
+                    // notebook. The popup closes itself once it returns to Colab.
+                    val isMainSession = session === this@BrowserSessionHolder.session
+                    if (isMainSession &&
+                        Urls.originOf(request.uri) == AUTH_ORIGIN &&
+                        popupSessions.none { it.isAuth }) {
+                        openPopupSession(request.uri, loadImmediately = true)
+                        GeckoResult.deny()
+                    } else {
+                        GeckoResult.allow()
+                    }
+                }
                 is Urls.Check.Invalid -> {
                     diagnostics.record("navigation_blocked", check.reason)
                     publishMessage(check.reason)
@@ -794,6 +826,7 @@ class BrowserSessionHolder(
                 findPopup(session)?.let { entry ->
                     entry.url = url
                     entry.isLoading = true
+                    if (Urls.originOf(url) == AUTH_ORIGIN) entry.isAuth = true
                     publish()
                 }
                 diagnostics.record("popup_page_start", "origin=${Urls.originOf(url) ?: "blank"}")
@@ -1082,6 +1115,10 @@ class BrowserSessionHolder(
         const val KEY_LAST_VERIFIED = "last_verified_at"
         const val KEY_DESKTOP_VIEWPORT = "desktop_viewport"
         const val MAX_POPUPS = 4
+        // Google sign-in and Drive mount consent run on accounts.google.com. Open
+        // them in a separate popup tab so the main Colab session keeps its notebook.
+        const val AUTH_ORIGIN = "https://accounts.google.com"
+        const val COLAB_ORIGIN = "https://colab.research.google.com"
     }
 }
 

@@ -97,23 +97,25 @@ full notebook URLs.
 ## UI structure
 
 - `WorkspaceRoute`: compact single-row top bar (tappable URL pill + status dot + `More`),
-  browser surface, compact bottom toolbar (`Back`, `Fwd`, `Reload`/`Stop`, `Home`, `Keys`, `PiP`,
-  `Full`). Expanding the top pill reveals the full URL bar and full `StatusStrip` (`Browser`,
-  `verified`, `Runtime/job: UNKNOWN`).
-- While a popup session is active (e.g. Google OAuth / Drive mount), a distinct popup header bar
-  shows the popup origin/title and a **Close** button to return directly to the live notebook.
-- The keyboard accessory bar is collapsed by default and toggled via **Keys**.
-- **Full** / **Hide toolbars** hides app chrome until the user taps **Controls**.
+  browser surface, compact bottom toolbar (`Back`, `Fwd`, `Reload`/`Stop`). Expanding the top pill
+  reveals the full URL bar and `StatusStrip` (`Browser`, `verified`, `Runtime/job`).
+- Google sign-in / Drive mount consent (`accounts.google.com`) is redirected into a separate
+  popup session via `onLoadRequest`, so the main Colab session is never navigated away. When the
+  auth popup returns to `colab.research.google.com`, it closes automatically and the main notebook
+  is silently reloaded to pick up the new cookies; Home/Back stay inside the notebook.
+- While any popup session is active (e.g. Drive mount consent), a distinct popup header bar shows
+  the popup origin/title and a **Close** button to return directly to the live notebook.
+- **Hide toolbars** hides app chrome until the user taps **Controls**.
 - Viewport mode defaults to responsive mobile layout (`VIEWPORT_MODE_MOBILE`) with desktop UA
   (`USER_AGENT_MODE_DESKTOP`) so Colab does not shrink to a desktop canvas with sidebars on phones;
   users can toggle desktop/mobile layout from **More**.
-- When the IME is visible, the top chrome, banners, toolbar, and key bar are hidden and a
-  compact one-line bar with **Done** (and **Close** if in a popup) remains.
+- When the IME is visible, the top chrome and banners are hidden and a compact one-line bar with
+  **Done** (and **Close** if in a popup) remains.
 - PiP/fullscreen renders only the browser surface (plus an exit control in fullscreen).
 - Reload on the main notebook always requires confirmation because job state is unknown; popup
   reload reloads only the popup without affecting the notebook.
-- Keyboard accessory bar sends keys only to the focused GeckoView; it warns when the page is not
-  focused.
+- Keyboard accessory bar, PiP button, Fullscreen button, diagnostics menu, WebView baseline and
+  Open-in-Chrome comparison entries were removed from the UI to maximize notebook space.
 
 ## Baseline harnesses
 

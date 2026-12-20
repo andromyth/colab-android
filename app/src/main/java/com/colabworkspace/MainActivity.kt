@@ -1,16 +1,12 @@
 package com.colabworkspace
 
 import android.app.Activity
-import android.app.PictureInPictureParams
 import android.content.ActivityNotFoundException
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.provider.Settings
-import android.util.Rational
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -98,15 +94,9 @@ class MainActivity : ComponentActivity() {
             ColabWorkspaceTheme {
                 WorkspaceRoute(
                     browser = app.browser,
-                    diagnostics = app.diagnostics,
-                    trials = app.trials,
                     isInPip = isInPip,
                     onPickFile = ::launchFilePicker,
                     onSaveDownload = ::launchDownloadPicker,
-                    onOpenChrome = ::openInChrome,
-                    onOpenWebViewBaseline = ::openWebViewBaseline,
-                    onOpenBatterySettings = ::openBatterySettings,
-                    onEnterPip = ::enterPip,
                 )
             }
         }
@@ -202,60 +192,7 @@ class MainActivity : ComponentActivity() {
         return if (pattern.matches(mimeType)) mimeType else "application/octet-stream"
     }
 
-    private fun openInChrome() {
-        val url = app.browser.state.value.currentUrl
-        val chrome = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-            setPackage(CHROME_PACKAGE)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        val installed = packageManager.resolveActivity(chrome, PackageManager.MATCH_DEFAULT_ONLY) != null
-        if (!installed) {
-            toast("Chrome is not installed. The WebView baseline is available from the menu.")
-            return
-        }
-        try {
-            startActivity(chrome)
-            app.diagnostics.record("chrome_comparison_opened", "user_action")
-        } catch (_: ActivityNotFoundException) {
-            toast("Chrome could not be opened.")
-        }
-    }
-
-    private fun openWebViewBaseline() {
-        startActivity(Intent(this, com.colabworkspace.browser.BaselineWebViewActivity::class.java))
-    }
-
-    private fun openBatterySettings() {
-        val intent = Intent(
-            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-            Uri.fromParts("package", packageName, null),
-        )
-        try {
-            startActivity(intent)
-        } catch (_: ActivityNotFoundException) {
-            toast("Battery settings are not available on this device.")
-        }
-    }
-
-    private fun enterPip() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val builder = PictureInPictureParams.Builder()
-            .setAspectRatio(Rational(16, 9))
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            builder.setSeamlessResizeEnabled(true)
-        }
-        try {
-            enterPictureInPictureMode(builder.build())
-        } catch (_: IllegalStateException) {
-            toast("Picture-in-picture is not available right now.")
-        }
-    }
-
     private fun toast(text: String) {
         Toast.makeText(this, text, Toast.LENGTH_LONG).show()
-    }
-
-    private companion object {
-        const val CHROME_PACKAGE = "com.android.chrome"
     }
 }
