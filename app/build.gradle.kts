@@ -39,8 +39,8 @@ android {
         applicationId = "com.colabworkspace"
         minSdk = 29
         targetSdk = 36
-        versionCode = 4
-        versionName = "1.1.0-workspace-preview"
+        versionCode = providers.gradleProperty("releaseVersionCode").orElse("110").get().toInt()
+        versionName = providers.gradleProperty("releaseVersionName").orElse("1.1.0").get()
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "GECKOVIEW_VERSION", "\"${libs.versions.geckoview.get()}\"")
