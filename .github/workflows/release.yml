@@ -86,7 +86,7 @@ jobs:
           gh release download v1.0.2-phase1 --repo "$GITHUB_REPOSITORY" \
             --pattern app-arm64-v8a-release.apk --dir "$RUNNER_TEMP/previous"
           certs() {
-            "$apksigner" verify --print-certs "$1" | sed -n 's/^Signer #[0-9]* certificate SHA-256 digest: //p' | sort
+            "$apksigner" verify --print-certs "$1" | sed -nE 's/^[[:space:]]*(Signer #[0-9]+|V[0-9.]+ Signer( #[0-9]+)?):?[[:space:]]+certificate SHA-256 digest:[[:space:]]+([[:xdigit:]]{64})[[:space:]]*$/\3/p' | tr '[:upper:]' '[:lower:]' | sort -u
           }
           expected="$(certs "$RUNNER_TEMP/previous/app-arm64-v8a-release.apk")"
           [[ -n "$expected" ]] || { echo "::error::Previous signing certificate unavailable"; exit 1; }
