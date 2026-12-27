@@ -54,6 +54,37 @@ jobs:
           yes | "$SDKMANAGER" --licenses > /dev/null || true
           "$SDKMANAGER" "platforms;android-37.2" "build-tools;37.0.0"
 
+      - name: Verify configured keystore against published APK before compiling
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_STORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          keystore="$(mktemp "$RUNNER_TEMP/colab-preflight.XXXXXX")"
+          trap 'rm -f "$keystore"' EXIT
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          unset ANDROID_KEYSTORE_BASE64
+          apksigner="$ANDROID_HOME/build-tools/37.0.0/apksigner"
+          gh release download v1.0.2-phase1 --repo "$GITHUB_REPOSITORY" \
+            --pattern app-arm64-v8a-release.apk --dir "$RUNNER_TEMP/previous"
+          certs() {
+            "$apksigner" verify --print-certs "$1" | sed -nE 's/^[[:space:]]*(Signer #[0-9]+|V[0-9.]+ Signer( #[0-9]+)?):?[[:space:]]+certificate SHA-256 digest:[[:space:]]+([[:xdigit:]]{64})[[:space:]]*$/\3/p' | tr '[:upper:]' '[:lower:]' | sort -u
+          }
+          expected="$(certs "$RUNNER_TEMP/previous/app-arm64-v8a-release.apk")"
+          [[ -n "$expected" ]] || { echo "::error::Previous signing certificate unavailable"; exit 1; }
+          configured="$(keytool -exportcert -keystore "$keystore" -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$ANDROID_KEY_ALIAS" | sha256sum | cut -d ' ' -f 1)"
+          echo "Previous APK certificate SHA-256: $expected"
+          echo "Configured keystore certificate SHA-256: $configured"
+          if [[ "$expected" != "$configured" ]]; then
+            echo "::error::Configured signing key differs from the previous release; use the original APK signing keystore and alias."
+            exit 1
+          fi
+          printf '%s\n' "$expected" > "$RUNNER_TEMP/colab-expected-signer.txt"
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@0b6dd653ba04f4f93bf581ec31e66cbd7dcb644d
         with:
@@ -83,12 +114,10 @@ jobs:
         run: |
           set -euo pipefail
           apksigner="$ANDROID_HOME/build-tools/37.0.0/apksigner"
-          gh release download v1.0.2-phase1 --repo "$GITHUB_REPOSITORY" \
-            --pattern app-arm64-v8a-release.apk --dir "$RUNNER_TEMP/previous"
           certs() {
             "$apksigner" verify --print-certs "$1" | sed -nE 's/^[[:space:]]*(Signer #[0-9]+|V[0-9.]+ Signer( #[0-9]+)?):?[[:space:]]+certificate SHA-256 digest:[[:space:]]+([[:xdigit:]]{64})[[:space:]]*$/\3/p' | tr '[:upper:]' '[:lower:]' | sort -u
           }
-          expected="$(certs "$RUNNER_TEMP/previous/app-arm64-v8a-release.apk")"
+          expected="$(cat "$RUNNER_TEMP/colab-expected-signer.txt")"
           [[ -n "$expected" ]] || { echo "::error::Previous signing certificate unavailable"; exit 1; }
           mkdir -p release-assets
           for abi in arm64-v8a armeabi-v7a x86_64 universal; do
