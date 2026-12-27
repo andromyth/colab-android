@@ -447,6 +447,10 @@ private fun NotebookActionsMenu(
     Box(modifier) {
         WorkspaceAction("Actions", Modifier.fillMaxWidth()) { expanded = true }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            DropdownMenuItem(text = { Text("Open Colab home") }, onClick = {
+                expanded = false
+                browser.loadUserInput(com.colabworkspace.browser.UrlPolicy.COLAB_HOME)
+            })
             listOf(
                 "Fit full Colab toolbar" to "fit",
                 "Restore normal zoom" to "normal",

@@ -99,6 +99,7 @@ class SessionStateMachineTest {
 
     @Test
     fun `restore is unknown and keeps prior verification metadata`() {
+        machine.onPageStart("https://colab.research.google.com/")
         machine.onPageStop(true)
         val verifiedAt = machine.current().lastVerifiedAt
         clock.advance(Duration.ofMinutes(10))
@@ -113,6 +114,7 @@ class SessionStateMachineTest {
 
     @Test
     fun `freshness becomes stale after five minutes`() {
+        machine.onPageStart("https://colab.research.google.com/")
         machine.onPageStop(true)
         clock.advance(Duration.ofMinutes(4))
         assertFalse(machine.freshness().isStale)
@@ -143,5 +145,12 @@ class SessionStateMachineTest {
             detail = "Notebook checkpoint reported at 10:01Z.",
         )
         assertEquals(SessionStatus.RUNNING, machine.current().job.status)
+    }
+
+    @Test fun blankPageNeverVerifiesConnection() {
+        machine.onPageStart("about:blank")
+        machine.onPageStop(true)
+        assertEquals(SessionStatus.UNKNOWN, machine.current().browser.status)
+        assertEquals(null, machine.current().lastVerifiedAt)
     }
 }

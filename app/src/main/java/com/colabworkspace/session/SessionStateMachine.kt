@@ -132,6 +132,10 @@ class SessionStateMachine(
         synchronized(lock) {
             val host = lastUrl?.let { com.colabworkspace.util.Urls.originOf(it) }
             when {
+                success && host == null -> setBrowserLocked(
+                    SessionStatus.UNKNOWN, StatusSource.NAVIGATION,
+                    "Waiting for a web page.", verify = false,
+                )
                 host == AUTH_ORIGIN -> setBrowserLocked(
                     SessionStatus.AUTH_REQUIRED,
                     StatusSource.AUTH_ORIGIN,

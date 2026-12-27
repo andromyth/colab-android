@@ -17,7 +17,12 @@ object UrlPolicy {
         "drive.google.com",
     )
 
-    fun forUrlBar(input: String): Urls.Check = Urls.normalizeUserInput(input)
+    fun forUrlBar(input: String): Urls.Check =
+        if (isBlankPage(input)) Urls.Check.Valid(COLAB_HOME, "colab.research.google.com")
+        else Urls.normalizeUserInput(input)
+
+    fun isBlankPage(url: String): Boolean =
+        url.trim().substringBefore('#').substringBefore('?').equals("about:blank", ignoreCase = true)
 
     fun forTopLevelNavigation(raw: String): Urls.Check = Urls.checkHttps(raw)
 
@@ -50,4 +55,21 @@ object UrlPolicy {
     }
 
     fun isTrustedHost(host: String?): Boolean = host in TRUSTED_DEEP_LINK_HOSTS
+}
+
+/** Only the main session uses this gate. OAuth popups can start blank. */
+internal class StartupNavigation(initial: String) {
+    private var pending: String? = initial
+    var hasPage = false
+        private set
+
+    fun takeInitial(): String? = pending.also { pending = null }
+    fun cancel() { pending = null }
+
+    fun observe(url: String): Boolean {
+        if (url.isBlank() || UrlPolicy.isBlankPage(url)) return false
+        cancel()
+        hasPage = true
+        return true
+    }
 }

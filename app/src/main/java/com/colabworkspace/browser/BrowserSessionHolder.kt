@@ -134,6 +134,7 @@ class BrowserSessionHolder(
     private val popupSessions = ArrayList<PopupEntry>()
     private var currentView: WeakReference<GeckoView>? = null
     private var currentUrl: String = UrlPolicy.COLAB_HOME
+    private var startup = StartupNavigation(UrlPolicy.COLAB_HOME)
     private var foreground = false
     private var notebookPort: WebExtension.Port? = null
     private var backgroundPriority = false
@@ -195,11 +196,13 @@ class BrowserSessionHolder(
             ?.let { UrlPolicy.restorableNotebookUrl(it) }
             ?: UrlPolicy.COLAB_HOME
 
+        startup = StartupNavigation(initial)
         currentUrl = initial
         stateMachine.onProcessRestored(restoredUrl, restoredVerified)
         _state.update {
             it.copy(
                 currentUrl = initial,
+                isLoading = true,
                 session = stateMachine.current(),
                 desktopViewport = desktopViewport,
             )
@@ -211,12 +214,10 @@ class BrowserSessionHolder(
         )
         // The bundled, origin-limited extension sends only action outcomes.
         // Browser startup continues even if the extension cannot be installed.
-        var initialNavigationDone = false
         fun finishInitialNavigation() {
-            if (initialNavigationDone) return
-            initialNavigationDone = true
-            // Do not replace a URL the user navigated to during installation.
-            if (currentUrl == initial) newSession.loadUri(initial)
+            if (session !== newSession || !newSession.isOpen) return
+            val url = startup.takeInitial() ?: return
+            newSession.loadUri(url)
         }
         mainHandler.postDelayed({ finishInitialNavigation() }, 3000)
         runtime.webExtensionController.ensureBuiltIn(
@@ -372,6 +373,8 @@ class BrowserSessionHolder(
                 ?: prefs.getString(KEY_LAST_URL, null)?.let(UrlPolicy::restorableNotebookUrl)
                 ?: UrlPolicy.COLAB_HOME
             reopenNotebook(target, retry)
+        } else if (!startup.hasPage || UrlPolicy.isBlankPage(currentUrl)) {
+            loadChecked(UrlPolicy.restorableNotebookUrl(currentUrl) ?: UrlPolicy.COLAB_HOME)
         } else if (_state.value.session.browser.status == com.colabworkspace.session.SessionStatus.ERROR) {
             // A failed load may leave a blank/error document as the current page.
             // Retry the intended notebook URL rather than reloading that blank page.
@@ -387,6 +390,7 @@ class BrowserSessionHolder(
         publish()
         val view = currentView?.get()
         view?.let { bindView(it, null) }
+        startup.cancel()
         target.open(runtime)
         if (backgroundPriority) target.setPriorityHint(GeckoSession.PRIORITY_HIGH)
         view?.let { bindView(it, target) }
@@ -620,10 +624,11 @@ class BrowserSessionHolder(
     fun currentOrigin(): String? = Urls.originOf(currentUrl)
 
     private fun loadChecked(url: String) {
+        val target = ensureSession()
+        startup.cancel()
         closeAllPopups("navigate")
         currentUrl = url
         _state.update { it.copy(currentUrl = url) }
-        val target = ensureSession()
         if (target.isOpen) target.loadUri(url) else reopenNotebook(target, url)
     }
 
@@ -808,6 +813,7 @@ class BrowserSessionHolder(
         ) {
             if (url == null) return
             if (session === this@BrowserSessionHolder.session) {
+                if (!startup.observe(url)) return
                 currentUrl = url
                 stateMachine.recordLocation(url)
                 saveLastUrl(verified = false)
@@ -891,6 +897,7 @@ class BrowserSessionHolder(
         ): GeckoResult<String>? {
             val origin = uri?.let { Urls.originOf(it) }
             if (session === this@BrowserSessionHolder.session) {
+                if (uri != null && UrlPolicy.isBlankPage(uri)) return null
                 diagnostics.record(
                     "load_error",
                     "category=${error.category} code=${error.code} origin=${origin ?: "unknown"}",
@@ -916,6 +923,7 @@ class BrowserSessionHolder(
     private val progressDelegate = object : GeckoSession.ProgressDelegate {
         override fun onPageStart(session: GeckoSession, url: String) {
             if (session === this@BrowserSessionHolder.session) {
+                if (!startup.observe(url)) return
                 currentUrl = url
                 stateMachine.onPageStart(url)
                 _state.update {
@@ -940,6 +948,7 @@ class BrowserSessionHolder(
 
         override fun onPageStop(session: GeckoSession, success: Boolean) {
             if (session === this@BrowserSessionHolder.session) {
+                if (!startup.hasPage) return
                 stateMachine.onPageStop(success)
                 _state.update {
                     it.copy(

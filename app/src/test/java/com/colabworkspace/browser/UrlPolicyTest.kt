@@ -98,4 +98,29 @@ class UrlPolicyTest {
         org.junit.Assert.assertEquals("https://colab.research.google.com/drive/abc",
             UrlPolicy.restorableNotebookUrl("https://colab.research.google.com/drive/abc?state=secret#cell"))
     }
+
+    @Test fun startupSurvivesBlankBeforeAndAfterExtensionReady() {
+        val gate = StartupNavigation(UrlPolicy.COLAB_HOME)
+        assertTrue(!gate.observe("about:blank"))
+        assertEquals(UrlPolicy.COLAB_HOME, gate.takeInitial())
+        assertTrue(!gate.observe("about:blank#initial"))
+        assertTrue(!gate.hasPage)
+        assertEquals(null, gate.takeInitial())
+        assertTrue(gate.observe(UrlPolicy.COLAB_HOME))
+        assertTrue(gate.hasPage)
+        assertEquals(UrlPolicy.COLAB_HOME, (UrlPolicy.forUrlBar("about:blank") as Urls.Check.Valid).url)
+    }
+
+    @Test fun startupPreservesExplicitNavigationAndSavedNotebook() {
+        val notebook = UrlPolicy.COLAB_HOME + "drive/abc"
+        val gate = StartupNavigation(notebook)
+        gate.observe("about:blank")
+        assertEquals(notebook, gate.takeInitial())
+        val explicit = StartupNavigation(notebook)
+        explicit.cancel()
+        assertEquals(null, explicit.takeInitial())
+        val redirected = StartupNavigation(notebook)
+        assertTrue(redirected.observe("https://accounts.google.com/"))
+        assertEquals(null, redirected.takeInitial())
+    }
 }
