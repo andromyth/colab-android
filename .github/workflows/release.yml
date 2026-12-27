@@ -54,9 +54,8 @@ jobs:
           yes | "$SDKMANAGER" --licenses > /dev/null || true
           "$SDKMANAGER" "platforms;android-37.2" "build-tools;37.0.0"
 
-      - name: Verify configured keystore against published APK before compiling
+      - name: Read configured signing certificate before compiling
         env:
-          GH_TOKEN: ${{ github.token }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_B64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_STORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
@@ -68,22 +67,10 @@ jobs:
           trap 'rm -f "$keystore"' EXIT
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
           unset ANDROID_KEYSTORE_BASE64
-          apksigner="$ANDROID_HOME/build-tools/37.0.0/apksigner"
-          gh release download v1.0.2-phase1 --repo "$GITHUB_REPOSITORY" \
-            --pattern app-arm64-v8a-release.apk --dir "$RUNNER_TEMP/previous"
-          certs() {
-            "$apksigner" verify --print-certs "$1" | sed -nE 's/^[[:space:]]*(Signer #[0-9]+|V[0-9.]+ Signer( #[0-9]+)?):?[[:space:]]+certificate SHA-256 digest:[[:space:]]+([[:xdigit:]]{64})[[:space:]]*$/\3/p' | tr '[:upper:]' '[:lower:]' | sort -u
-          }
-          expected="$(certs "$RUNNER_TEMP/previous/app-arm64-v8a-release.apk")"
-          [[ -n "$expected" ]] || { echo "::error::Previous signing certificate unavailable"; exit 1; }
           configured="$(keytool -exportcert -keystore "$keystore" -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$ANDROID_KEY_ALIAS" | sha256sum | cut -d ' ' -f 1)"
-          echo "Previous APK certificate SHA-256: $expected"
+          [[ "$configured" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Configured signing certificate unavailable"; exit 1; }
           echo "Configured keystore certificate SHA-256: $configured"
-          if [[ "$expected" != "$configured" ]]; then
-            echo "::error::Configured signing key differs from the previous release; use the original APK signing keystore and alias."
-            exit 1
-          fi
-          printf '%s\n' "$expected" > "$RUNNER_TEMP/colab-expected-signer.txt"
+          printf '%s\n' "$configured" > "$RUNNER_TEMP/colab-expected-signer.txt"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@0b6dd653ba04f4f93bf581ec31e66cbd7dcb644d
@@ -107,9 +94,7 @@ jobs:
           chmod +x gradlew
           ./gradlew --no-daemon lintDebug testDebugUnitTest assembleRelease
 
-      - name: Verify all APKs against previous release signer
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Verify all APKs against configured keystore signer
         shell: bash
         run: |
           set -euo pipefail
@@ -118,7 +103,7 @@ jobs:
             "$apksigner" verify --print-certs "$1" | sed -nE 's/^[[:space:]]*(Signer #[0-9]+|V[0-9.]+ Signer( #[0-9]+)?):?[[:space:]]+certificate SHA-256 digest:[[:space:]]+([[:xdigit:]]{64})[[:space:]]*$/\3/p' | tr '[:upper:]' '[:lower:]' | sort -u
           }
           expected="$(cat "$RUNNER_TEMP/colab-expected-signer.txt")"
-          [[ -n "$expected" ]] || { echo "::error::Previous signing certificate unavailable"; exit 1; }
+          [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Configured signing certificate unavailable"; exit 1; }
           mkdir -p release-assets
           for abi in arm64-v8a armeabi-v7a x86_64 universal; do
             apk="app/build/outputs/apk/release/app-$abi-release.apk"
@@ -146,6 +131,7 @@ jobs:
           Android workspace preview: responsive phone layout, Drive and file handling improvements,
           and a separate Personal AI workspace with Drive-backed data.
 
+          Signing key changed: back up local data and uninstall older versions before installing this release.
           Use the ARM64 APK for most modern Android phones, or the universal APK if unsure.
           This preview needs physical-device validation of Google sign-in, Drive operations and AI runtime connectivity.
           Native on-device model execution is not included in this preview.
