@@ -1,6 +1,9 @@
 name: Signed Android release
 
 on:
+  push:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
@@ -8,7 +11,7 @@ permissions:
 
 concurrency:
   group: android-release
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   release:
@@ -155,14 +158,15 @@ jobs:
             exit 1
           fi
           cat > "$RUNNER_TEMP/release-notes.md" <<'NOTES'
-          Android workspace: responsive phone layout, Drive and file handling improvements,
-          and a separate Personal AI workspace with Drive-backed data.
+          Android workspace: phone notebook run and scroll controls, Google Drive,
+          a personal Colab T4/CPU model notebook, and opt-in background mode.
 
           If upgrading from v1.0.x signed with the original key, back up local data and uninstall before installing.
           Use the ARM64 APK for most modern Android phones, or the universal APK if unsure.
           This preview needs physical-device validation of Google sign-in, Drive operations and AI runtime connectivity.
-          Native on-device model execution is not included in this preview.
+          Model inference runs in Colab or via a configured endpoint; native on-device inference is not bundled.
+          Background mode does not extend Google Colab runtime limits.
           NOTES
           gh release create "$tag" release-assets/* --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" --title "Colab Android $version" \
-            --notes-file "$RUNNER_TEMP/release-notes.md" --latest
+            --notes-file "$RUNNER_TEMP/release-notes.md" --generate-notes --latest
