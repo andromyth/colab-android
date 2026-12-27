@@ -41,5 +41,13 @@ object UrlPolicy {
         return forExternalIntent(extracted)
     }
 
+    /** Persist only notebook navigation, never authentication redirect parameters. */
+    fun restorableNotebookUrl(raw: String): String? {
+        val checked = Urls.checkHttps(raw) as? Urls.Check.Valid ?: return null
+        if (checked.host != "colab.research.google.com") return null
+        val path = java.net.URI(checked.url).rawPath.orEmpty().ifEmpty { "/" }
+        return "https://colab.research.google.com$path"
+    }
+
     fun isTrustedHost(host: String?): Boolean = host in TRUSTED_DEEP_LINK_HOSTS
 }

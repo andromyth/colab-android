@@ -110,7 +110,7 @@ class BrowserSessionHolder(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val prefs = app.getSharedPreferences("workspace", Context.MODE_PRIVATE)
     private val stateMachine = SessionStateMachine()
-    private val requestIds = AtomicLong(1)
+    private val requestIds = AtomicLong(SystemClock.elapsedRealtimeNanos())
     private val messageIds = AtomicLong(1)
 
     private val _state = MutableStateFlow(BrowserViewState(session = stateMachine.current()))
@@ -168,7 +168,7 @@ class BrowserSessionHolder(
         session?.let { return it }
 
         val settings = GeckoSessionSettings.Builder()
-            .userAgentMode(GeckoSessionSettings.USER_AGENT_MODE_DESKTOP)
+            .userAgentMode(userAgentModeFor(desktopViewport))
             .viewportMode(viewportModeFor(desktopViewport))
             .suspendMediaWhenInactive(false)
             .allowJavascript(true)
@@ -185,9 +185,7 @@ class BrowserSessionHolder(
             .takeIf { it > 0L }
             ?.let(Instant::ofEpochMilli)
         val initial = restoredUrl
-            ?.let { UrlPolicy.forTopLevelNavigation(it) }
-            ?.let { it as? Urls.Check.Valid }
-            ?.url
+            ?.let { UrlPolicy.restorableNotebookUrl(it) }
             ?: UrlPolicy.COLAB_HOME
 
         currentUrl = initial
@@ -202,7 +200,7 @@ class BrowserSessionHolder(
 
         diagnostics.record(
             "session_opened",
-            "engine=GeckoView initial_origin=${Urls.originOf(initial)} desktop_ua=true desktop_viewport=$desktopViewport",
+            "engine=GeckoView initial_origin=${Urls.originOf(initial)} desktop_ua=$desktopViewport desktop_viewport=$desktopViewport",
         )
         newSession.loadUri(initial)
         return newSession
@@ -342,8 +340,14 @@ class BrowserSessionHolder(
         if (desktopViewport == enabled) return
         desktopViewport = enabled
         prefs.edit().putBoolean(KEY_DESKTOP_VIEWPORT, enabled).apply()
-        session?.settings?.viewportMode = viewportModeFor(enabled)
-        popupSessions.forEach { it.session.settings.viewportMode = viewportModeFor(enabled) }
+        session?.settings?.apply {
+            userAgentMode = userAgentModeFor(enabled)
+            viewportMode = viewportModeFor(enabled)
+        }
+        popupSessions.forEach {
+            it.session.settings.userAgentMode = userAgentModeFor(enabled)
+            it.session.settings.viewportMode = viewportModeFor(enabled)
+        }
         diagnostics.record("viewport_mode_changed", "desktop=$enabled")
         _state.update { it.copy(desktopViewport = enabled) }
     }
@@ -393,12 +397,15 @@ class BrowserSessionHolder(
         if (pending?.requestId != requestId) return
         pendingFilePrompt = null
         pendingFilePromptOwner = null
-        runCatching {
-            pending.result.complete(pending.prompt.confirm(app, uris))
-        }.onFailure {
-            pending.result.complete(pending.prompt.dismiss())
-            diagnostics.record("file_prompt_failed", "confirm_error")
-        }
+        // A selection is not proof of a completed upload. Give the originating
+        // Gecko prompt exactly one response; never retry a completed result.
+        val response = runCatching { pending.prompt.confirm(app, uris) }
+            .getOrElse {
+                diagnostics.record("file_prompt_failed", "confirm_error")
+                publishMessage("The selected file could not be opened by the browser. Select it again.")
+                pending.prompt.dismiss()
+            }
+        pending.result.complete(response)
         publish()
     }
 
@@ -508,6 +515,10 @@ class BrowserSessionHolder(
         target.setPermissionDelegate(permissionDelegate)
     }
 
+    private fun userAgentModeFor(desktop: Boolean): Int =
+        if (desktop) GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
+        else GeckoSessionSettings.USER_AGENT_MODE_MOBILE
+
     private fun viewportModeFor(desktop: Boolean): Int =
         if (desktop) {
             GeckoSessionSettings.VIEWPORT_MODE_DESKTOP
@@ -523,9 +534,9 @@ class BrowserSessionHolder(
         }
     }
 
-    private fun openPopupSession(initialUri: String, loadImmediately: Boolean = false): GeckoSession {
+    private fun openPopupSession(initialUri: String): GeckoSession {
         val popupSettings = GeckoSessionSettings.Builder()
-            .userAgentMode(GeckoSessionSettings.USER_AGENT_MODE_DESKTOP)
+            .userAgentMode(userAgentModeFor(desktopViewport))
             .viewportMode(viewportModeFor(desktopViewport))
             .suspendMediaWhenInactive(false)
             .allowJavascript(true)
@@ -534,9 +545,8 @@ class BrowserSessionHolder(
 
         // GeckoView requires onNewSession to return a freshly constructed,
         // unopened GeckoSession so it can attach window.opener and load the
-        // target URI without destroying the parent notebook session. When we
-        // intercept a main-frame navigation ourselves (loadImmediately = true)
-        // there is no onNewSession callback, so we open and load it here.
+        // target URI without destroying the parent notebook session.
+        // Never manufacture a new auth navigation or reload the opener.
         val popup = GeckoSession(popupSettings)
         attachDelegates(popup)
         val url = if (initialUri.isEmpty()) "about:blank" else initialUri
@@ -546,10 +556,6 @@ class BrowserSessionHolder(
             isAuth = Urls.originOf(url) == AUTH_ORIGIN,
         )
         popupSessions.add(entry)
-        if (loadImmediately) {
-            popup.open(runtime)
-            popup.loadUri(url)
-        }
         runOnMain {
             currentView?.get()?.let { view ->
                 if (view.session !== popup) {
@@ -668,7 +674,9 @@ class BrowserSessionHolder(
     }
 
     private fun saveLastUrl(verified: Boolean) {
-        val editor = prefs.edit().putString(KEY_LAST_URL, currentUrl)
+        // Do not persist an OAuth redirect or its query/fragment.
+        val safeUrl = UrlPolicy.restorableNotebookUrl(currentUrl) ?: return
+        val editor = prefs.edit().putString(KEY_LAST_URL, safeUrl)
         if (verified) {
             editor.putLong(KEY_LAST_VERIFIED, System.currentTimeMillis())
         }
@@ -693,19 +701,9 @@ class BrowserSessionHolder(
                     entry.url = url
                     val origin = Urls.originOf(url)
                     if (origin == AUTH_ORIGIN) entry.isAuth = true
-                    // When Google sign-in / Drive mount completes, the auth popup
-                    // is redirected back to Colab. Close the popup and reload the
-                    // main notebook silently so it picks up the new auth cookies.
-                    // The main session is never navigated away, so Home/Back stay
-                    // inside the Colab notebook.
-                    if (origin == COLAB_ORIGIN && entry.isAuth) {
-                        mainHandler.post {
-                            if (findPopup(session) != null) {
-                                closePopup(session, "signin_complete")
-                                this@BrowserSessionHolder.session?.reload()
-                            }
-                        }
-                    }
+                    // A Colab URL is not proof of completed consent. Keep
+                    // the popup alive until the website closes it or the user
+                    // explicitly returns. Preserve the notebook and its job.
                     publish()
                 }
             }
@@ -738,20 +736,9 @@ class BrowserSessionHolder(
             request: GeckoSession.NavigationDelegate.LoadRequest,
         ): GeckoResult<AllowOrDeny>? {
             return when (val check = UrlPolicy.forTopLevelNavigation(request.uri)) {
-                is Urls.Check.Valid -> {
-                    // Open Google sign-in / Drive mount consent in a separate popup
-                    // tab so the main Colab session is never navigated away from the
-                    // notebook. The popup closes itself once it returns to Colab.
-                    val isMainSession = session === this@BrowserSessionHolder.session
-                    if (isMainSession &&
-                        Urls.originOf(request.uri) == AUTH_ORIGIN &&
-                        popupSessions.none { it.isAuth }) {
-                        openPopupSession(request.uri, loadImmediately = true)
-                        GeckoResult.deny()
-                    } else {
-                        GeckoResult.allow()
-                    }
-                }
+                // Same-tab redirects must remain in the originating browsing
+                // context. Genuine window.open uses onNewSession below.
+                is Urls.Check.Valid -> GeckoResult.allow()
                 is Urls.Check.Invalid -> {
                     diagnostics.record("navigation_blocked", check.reason)
                     publishMessage(check.reason)
@@ -1115,10 +1102,7 @@ class BrowserSessionHolder(
         const val KEY_LAST_VERIFIED = "last_verified_at"
         const val KEY_DESKTOP_VIEWPORT = "desktop_viewport"
         const val MAX_POPUPS = 4
-        // Google sign-in and Drive mount consent run on accounts.google.com. Open
-        // them in a separate popup tab so the main Colab session keeps its notebook.
         const val AUTH_ORIGIN = "https://accounts.google.com"
-        const val COLAB_ORIGIN = "https://colab.research.google.com"
     }
 }
 

@@ -3,6 +3,7 @@ package com.colabworkspace
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.ComponentName
 import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
@@ -11,8 +12,10 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.view.WindowCompat
@@ -20,7 +23,13 @@ import com.colabworkspace.browser.PendingDownload
 import com.colabworkspace.browser.PendingFilePrompt
 import com.colabworkspace.ui.ColabWorkspaceTheme
 import com.colabworkspace.ui.WorkspaceRoute
+import com.colabworkspace.util.UploadMimeTypes
 import org.mozilla.geckoview.GeckoSession
+import com.google.android.gms.auth.api.identity.AuthorizationRequest
+import com.google.android.gms.auth.api.identity.AuthorizationResult
+import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.api.Scope
+import com.colabworkspace.drive.DriveController
 
 /**
  * Single foreground surface for the workspace.
@@ -37,6 +46,43 @@ class MainActivity : ComponentActivity() {
     private var isInPip by mutableStateOf(false)
     private var filePromptId: Long? = null
     private var downloadRequestId: Long? = null
+    private var section by mutableStateOf("notebooks")
+
+    private val driveAuthorization =
+        registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
+            val data = result.data
+            if (result.resultCode != Activity.RESULT_OK || data == null) {
+                app.drive.authError("Drive authorization was cancelled.")
+            } else {
+                runCatching { Identity.getAuthorizationClient(this).getAuthorizationResultFromIntent(data) }
+                    .onSuccess(::acceptDriveAuthorization)
+                    .onFailure { app.drive.authError("Google Drive authorization failed. Check OAuth configuration.") }
+            }
+        }
+
+    private fun acceptDriveAuthorization(result: AuthorizationResult) {
+        val token = result.accessToken
+        if (token.isNullOrBlank() || DriveController.SCOPE !in result.grantedScopes) {
+            app.drive.authError("Google Drive permission was not granted.")
+        } else app.drive.connect(token)
+    }
+
+    private fun connectDrive() {
+        if (app.drive.state.value.busy) return
+        val request = AuthorizationRequest.builder()
+            .setRequestedScopes(listOf(Scope(DriveController.SCOPE))).build()
+        Identity.getAuthorizationClient(this).authorize(request)
+            .addOnSuccessListener { result ->
+                val pending = result.pendingIntent
+                if (result.hasResolution() && pending != null) {
+                    runCatching { driveAuthorization.launch(IntentSenderRequest.Builder(pending.intentSender).build()) }
+                        .onFailure { app.drive.authError("Google authorization screen could not be opened.") }
+                } else acceptDriveAuthorization(result)
+            }
+            .addOnFailureListener {
+                app.drive.authError("Google authorization unavailable. Check Play services and OAuth client setup; manual file backup remains available.")
+            }
+    }
 
     private val singleFilePicker =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -78,6 +124,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        filePromptId = savedInstanceState?.getLong("file_prompt", -1L)?.takeIf { it >= 0 }
+        downloadRequestId = savedInstanceState?.getLong("download_request", -1L)?.takeIf { it >= 0 }
+        section = savedInstanceState?.getString("workspace_section") ?: "notebooks"
         // Android 11+ reports IME insets, so Compose can reserve the keyboard as
         // layout space. On Android 10 (minSdk 29) IME insets are not reported,
         // so keep the classic decor-fits-window behaviour where adjustResize
@@ -88,23 +137,48 @@ class MainActivity : ComponentActivity() {
             WindowCompat.setDecorFitsSystemWindows(window, true)
         }
         app.browser.ensureSession()
-        app.browser.handleIntent(intent)
+        if (savedInstanceState == null) app.browser.handleIntent(intent)
 
         setContent {
             ColabWorkspaceTheme {
-                WorkspaceRoute(
-                    browser = app.browser,
-                    isInPip = isInPip,
-                    onPickFile = ::launchFilePicker,
-                    onSaveDownload = ::launchDownloadPicker,
-                )
+                val state by app.browser.state.collectAsState()
+                // A pending browser prompt takes precedence over the other sections.
+                val browserRequired = isInPip || state.isFullScreen || state.popup != null ||
+                    state.pendingFilePrompt != null || state.pendingDownload != null || state.pendingJsPrompt != null
+                when (if (browserRequired) "notebooks" else section) {
+                    "ai" -> com.colabworkspace.ai.AiScreen(app.ai, onBack = { section = "notebooks" },
+                        onFiles = { section = "files" })
+                    "files" -> com.colabworkspace.drive.FilesScreen(app.ai, app.drive,
+                        onBack = { section = "notebooks" }, onConnect = ::connectDrive)
+                    "diagnostics" -> com.colabworkspace.ui.DiagnosticsScreen(
+                        app.browser, app.diagnostics, app.trials,
+                        onBack = { section = "notebooks" },
+                        onOpenBatterySettings = { startActivity(Intent(android.provider.Settings.ACTION_BATTERY_SAVER_SETTINGS)) },
+                    )
+                    else -> WorkspaceRoute(
+                        browser = app.browser,
+                        isInPip = isInPip,
+                        onPickFile = ::launchFilePicker,
+                        onSaveDownload = ::launchDownloadPicker,
+                        onOpenSection = { section = it },
+                        onExternalBrowser = ::openExternalBrowser,
+                    )
+                }
             }
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        filePromptId?.let { outState.putLong("file_prompt", it) }
+        downloadRequestId?.let { outState.putLong("download_request", it) }
+        outState.putString("workspace_section", section)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        section = "notebooks"
         app.browser.handleIntent(intent)
     }
 
@@ -130,6 +204,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun launchFilePicker(pending: PendingFilePrompt) {
+        if (filePromptId == pending.requestId) return
+        if (filePromptId != null) {
+            app.browser.cancelFilePrompt(pending.requestId)
+            toast("Another file selection is still open. Try again after it closes.")
+            return
+        }
         filePromptId = pending.requestId
         if (pending.capture != GeckoSession.PromptDelegate.FilePrompt.Capture.NONE) {
             app.diagnostics.record(
@@ -137,17 +217,22 @@ class MainActivity : ComponentActivity() {
                 "capture=${pending.capture} camera_not_requested",
             )
         }
-        when (pending.type) {
-            GeckoSession.PromptDelegate.FilePrompt.Type.SINGLE ->
-                singleFilePicker.launch(mimeTypes(pending))
-            GeckoSession.PromptDelegate.FilePrompt.Type.MULTIPLE ->
-                multipleFilePicker.launch(mimeTypes(pending))
-            GeckoSession.PromptDelegate.FilePrompt.Type.FOLDER ->
-                folderPicker.launch(null)
-            else -> {
-                app.browser.cancelFilePrompt(pending.requestId)
-                filePromptId = null
+        try {
+            when (pending.type) {
+                GeckoSession.PromptDelegate.FilePrompt.Type.SINGLE ->
+                    singleFilePicker.launch(mimeTypes(pending))
+                GeckoSession.PromptDelegate.FilePrompt.Type.MULTIPLE ->
+                    multipleFilePicker.launch(mimeTypes(pending))
+                GeckoSession.PromptDelegate.FilePrompt.Type.FOLDER ->
+                    folderPicker.launch(null)
+                else -> cancelPendingFilePrompt()
             }
+        } catch (_: ActivityNotFoundException) {
+            cancelPendingFilePrompt()
+            toast("No compatible file picker is installed.")
+        } catch (_: SecurityException) {
+            cancelPendingFilePrompt()
+            toast("File picker access was denied.")
         }
     }
 
@@ -164,13 +249,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun mimeTypes(pending: PendingFilePrompt): Array<String> {
-        val declared = pending.mimeTypes
-            ?.filter { it.isNotBlank() && it.length <= 120 }
-            ?.toTypedArray()
-        return if (declared.isNullOrEmpty()) arrayOf("*/*") else declared
+        return UploadMimeTypes.normalize(pending.mimeTypes)
     }
 
     private fun launchDownloadPicker(pending: PendingDownload) {
+        if (downloadRequestId != null) return
         downloadRequestId = pending.requestId
         val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
@@ -190,6 +273,18 @@ class MainActivity : ComponentActivity() {
     private fun safeMimeType(mimeType: String): String {
         val pattern = Regex("^[A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+$")
         return if (pattern.matches(mimeType)) mimeType else "application/octet-stream"
+    }
+
+    private fun openExternalBrowser() {
+        val url = com.colabworkspace.browser.UrlPolicy.restorableNotebookUrl(app.browser.state.value.currentUrl)
+            ?: com.colabworkspace.browser.UrlPolicy.COLAB_HOME
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+        val chooser = Intent.createChooser(intent, "Open in browser").putExtra(
+            Intent.EXTRA_EXCLUDE_COMPONENTS, arrayOf(ComponentName(this, MainActivity::class.java)),
+        )
+        try { startActivity(chooser) } catch (_: ActivityNotFoundException) {
+            toast("No external browser is installed.")
+        }
     }
 
     private fun toast(text: String) {

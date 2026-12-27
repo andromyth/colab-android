@@ -105,3 +105,10 @@ the per-ABI downloads stay around 90–100 MiB.
 ## License
 
 No license has been chosen yet. Treat this as all rights reserved until a license is added.
+
+## Workspace preview
+
+See [Workspace preview setup and validation](docs/WORKSPACE_PREVIEW.md) for
+the newer mobile layout, Google Drive integration, Personal AI section, backup
+format, setup and limitations. The earlier Phase 1 device gate results above
+are historical and do not certify the preview.

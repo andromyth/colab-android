@@ -103,3 +103,17 @@ device. A page that still renders is not evidence that a cell is running.
 - Android/OEM battery optimisation can kill the process during long runs. The app reports what it
   observed and does not fake continuity.
 - The WebView baseline is test-only and intentionally limited; it is not hardened for production.
+
+## Workspace preview additions
+
+The native Files & Drive section separately requests a user-consented
+`drive.file` OAuth grant via Google Identity Services; it does **not** read
+browser authentication. Tokens are kept in process memory only and never
+exported or logged. The app stores private chat data in its private directory;
+explicit backup encrypts snapshots with AES-GCM and a user-held recovery
+passphrase. The optional model endpoint receives only submitted chat context;
+HTTPS is required except an explicitly configured local server at 127.0.0.1.
+The Colab browser's HTTPS-only policy, TLS validation, and no-JS-bridge rules
+are unchanged. The earlier "never implements an OAuth client" rule applies
+to the embedded browser, not the separate explicitly authorized Drive feature.
+See WORKSPACE_PREVIEW.md for remaining limits.
