@@ -117,7 +117,12 @@
     let handled = false;
     try {
       const action = message.action;
-      if (action === "fit" || action === "normal") {
+      if (action === "editorReady") {
+        // Report only the presence of rendered editor UI, never cell contents.
+        const items = elements();
+        handled = items.some(e => e.matches("colab-code-cell,colab-text-cell,colab-run-button,.cell.code,.cell.text") && rendered(e)) ||
+          !!control(items, commands.runAll);
+      } else if (action === "fit" || action === "normal") {
         fitMode = action;
         handled = updateFit(true);
       } else {

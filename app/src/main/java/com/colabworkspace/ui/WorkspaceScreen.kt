@@ -6,6 +6,8 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
+import com.colabworkspace.browser.UrlPolicy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -84,6 +86,39 @@ import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 
+@Composable
+fun WorkspaceHome(browser: BrowserSessionHolder, onSection: (String) -> Unit, onExternal: () -> Unit) {
+    val last = browser.lastNotebook
+    fun open(url: String) {
+        if (browser.loadUserInput(url)) onSection("notebooks")
+    }
+    Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()
+        .verticalScroll(rememberScrollState()).padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("Colab Workspace", style = MaterialTheme.typography.headlineMedium)
+        if (browser.hasSession) {
+            Button(onClick = { onSection("notebooks") }, modifier = Modifier.fillMaxWidth()) {
+                Text("Return to open page")
+            }
+        } else if (last != null) {
+            Button(onClick = { open(last) }, modifier = Modifier.fillMaxWidth()) {
+                Text("Resume last notebook")
+            }
+        }
+        Button(onClick = { open(UrlPolicy.COLAB_HOME) }, modifier = Modifier.fillMaxWidth()) {
+            Text("Open Google Colab")
+        }
+        Button(onClick = { onSection("ai") }, modifier = Modifier.fillMaxWidth()) {
+            Text("AI Models")
+        }
+        Button(onClick = { onSection("files") }, modifier = Modifier.fillMaxWidth()) {
+            Text("Files & Drive")
+        }
+        TextButton(onClick = onExternal) { Text("Open in external browser") }
+        TextButton(onClick = { onSection("diagnostics") }) { Text("Diagnostics") }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun WorkspaceRoute(
@@ -117,6 +152,26 @@ fun WorkspaceRoute(
 
     val activePopup = state.popup
     val activeIsLoading = activePopup?.isLoading ?: state.isLoading
+    val colab = Urls.originOf(state.currentUrl) == "https://colab.research.google.com"
+    val notebookPage = colab && listOf("/drive/", "/github/", "/notebooks/", "/gist/").any {
+        Urls.pathOf(state.currentUrl)?.startsWith(it) == true
+    }
+    val waiting = notebookPage && !state.editorReady && activePopup == null &&
+        state.session.browser.status !in setOf(SessionStatus.ERROR, SessionStatus.OFFLINE, SessionStatus.AUTH_REQUIRED)
+    var slow by remember(state.currentUrl, waiting, state.isLoading) { mutableStateOf(false) }
+    LaunchedEffect(waiting, state.currentUrl, state.isLoading, activePopup != null, state.editorReady, state.isForeground) {
+        if (colab && !state.editorReady && activePopup == null && state.isForeground) {
+            repeat(10) {
+                delay(1500)
+                browser.checkEditor()
+            }
+            slow = true
+            while (true) {
+                delay(5000)
+                browser.checkEditor()
+            }
+        }
+    }
 
     LaunchedEffect(state.message?.id) {
         val message = state.message ?: return@LaunchedEffect
@@ -208,7 +263,7 @@ fun WorkspaceRoute(
                         popupActive = activePopup != null,
                         onClosePopup = { browser.closeTopPopup() },
                         onDone = { keyboard?.hide() },
-                        onRun = if (activePopup == null && Urls.originOf(state.currentUrl) == "https://colab.research.google.com") {
+                        onRun = if (activePopup == null && colab && state.editorReady) {
                             { browser.notebookAction("run") }
                         } else null,
                     )
@@ -245,6 +300,7 @@ fun WorkspaceRoute(
                                 onSubmitted = { headerExpanded = false },
                             )
                             StatusStrip(
+                                waiting = waiting,
                                 snapshot = state.session,
                                 desktopViewport = state.desktopViewport,
                             )
@@ -283,8 +339,8 @@ fun WorkspaceRoute(
                         // One row in a wide window preserves scarce vertical notebook space.
                         // Two rows on phones keep every action within the physical screen.
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            WorkspaceAction("Run cell", Modifier.weight(1f), canUseNotebook) { browser.notebookAction("run") }
-                            WorkspaceAction("Run all", Modifier.weight(1f), canUseNotebook) { showRunAllConfirm = true }
+                            WorkspaceAction("Run cell", Modifier.weight(1f), canUseNotebook && state.editorReady) { browser.notebookAction("run") }
+                            WorkspaceAction("Run all", Modifier.weight(1f), canUseNotebook && state.editorReady) { showRunAllConfirm = true }
                             WorkspaceAction("↑", Modifier.weight(.55f), canUseNotebook) { browser.notebookAction("up") }
                             WorkspaceAction("↓", Modifier.weight(.55f), canUseNotebook) { browser.notebookAction("down") }
                             NotebookActionsMenu(Modifier.weight(1f), browser, canUseNotebook, askReload, onExternalBrowser)
@@ -343,6 +399,25 @@ fun WorkspaceRoute(
                 )
             }
             if (!imeVisible && activePopup == null) {
+                if (waiting) {
+                    Surface(color = MaterialTheme.colorScheme.surfaceVariant) {
+                        Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
+                            Text(if (slow) "Colab editor not detected. You can keep waiting or try another view."
+                                else "Opening Colab…", style = MaterialTheme.typography.bodyMedium)
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                TextButton(onClick = { onOpenSection("home") }) { Text("Home") }
+                                if (slow) {
+                                    TextButton(onClick = {
+                                        pendingViewport = !state.desktopViewport
+                                        reloadReason = "Switch layout and retry?"
+                                        showReloadConfirm = true
+                                    }) { Text(if (state.desktopViewport) "Try mobile" else "Try desktop") }
+                                    TextButton(onClick = onExternalBrowser) { Text("Browser") }
+                                }
+                            }
+                        }
+                    }
+                }
                 when (state.session.browser.status) {
                     SessionStatus.AUTH_REQUIRED -> AuthBanner()
                     SessionStatus.ERROR -> ErrorBanner(
@@ -671,6 +746,7 @@ private fun UrlBar(
 
 @Composable
 private fun StatusStrip(
+    waiting: Boolean,
     snapshot: SessionSnapshot,
     desktopViewport: Boolean,
 ) {
@@ -694,14 +770,14 @@ private fun StatusStrip(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    "Browser: ${statusLabel(snapshot.browser.status)}",
+                    if (waiting) "Colab editor pending" else "Browser: ${statusLabel(snapshot.browser.status)}",
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.SemiBold,
                     color = statusColor(snapshot.browser.status),
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    snapshot.lastVerifiedAt?.let {
+                    if (waiting) "" else snapshot.lastVerifiedAt?.let {
                         "verified ${timeLabel(it)}${if (stale) " (stale)" else ""}"
                     } ?: "unverified",
                     style = MaterialTheme.typography.labelSmall,
@@ -735,6 +811,9 @@ private fun OverflowMenu(
             modifier = Modifier.heightIn(min = 36.dp),
         ) { Text("More") }
         DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+            DropdownMenuItem(text = { Text("Workspace home") }, onClick = {
+                menuOpen = false; onOpenSection("home")
+            })
             DropdownMenuItem(text = { Text("Personal AI") }, onClick = {
                 menuOpen = false; onOpenSection("ai")
             })

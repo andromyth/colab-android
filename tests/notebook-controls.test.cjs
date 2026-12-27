@@ -7,7 +7,7 @@ function element(text, {button = false, scroll = false, bottom = false} = {}) {
   return {
     id: scroll ? "notebook" : "", className: "", textContent: text,
     scrollTop: bottom ? 600 : 0, scrollHeight: scroll ? 1000 : 100, clientHeight: scroll ? 400 : 100,
-    getAttribute: () => null, matches: () => button,
+    getAttribute: () => null, matches: selector => button && selector.startsWith("button,"),
     getBoundingClientRect: () => ({width: 300, height: 400, top: 0, bottom: 400, left: 0, right: 300}),
     click() { this.clicked = true; },
     scrollBy({top}) { this.scrollTop += top; },
@@ -81,4 +81,22 @@ test("home page remains unmodified", () => {
   const action = setup([], {path: "/"});
   assert.equal(action("fit"), false);
   assert.equal(action.meta.content,"width=device-width");
+});
+
+test("a loading screen cannot report an editor or execute anything", () => {
+  const loading = element("Loading…");
+  const close = element("Close", {button:true});
+  const items = [loading, close];
+  const action = setup(items);
+  assert.equal(action("editorReady"), false);
+  const run = element("Run all", {button:true});
+  items.push(run);
+  assert.equal(action("editorReady"), true);
+  assert.equal(run.clicked, undefined);
+  assert.equal(close.clicked, undefined);
+});
+test("an editor cell is recognized without English toolbar labels", () => {
+  const cell = element("");
+  cell.matches = selector => selector.includes("colab-code-cell");
+  assert.equal(setup([cell])("editorReady"), true);
 });

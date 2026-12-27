@@ -39,7 +39,6 @@ import org.mozilla.geckoview.WebResponse
 import org.mozilla.geckoview.WebExtension
 import org.json.JSONObject
 import java.lang.ref.WeakReference
-import java.time.Instant
 import java.util.concurrent.atomic.AtomicLong
 
 data class UiMessage(val id: Long, val text: String)
@@ -97,6 +96,7 @@ data class BrowserViewState(
     val pendingJsPrompt: PendingJsPrompt? = null,
     val message: UiMessage? = null,
     val browserError: String? = null,
+    val editorReady: Boolean = false,
 )
 
 /**
@@ -170,8 +170,12 @@ class BrowserSessionHolder(
         networkMonitor.start()
     }
 
+    val hasSession: Boolean get() = session != null
+    val lastNotebook: String? get() = prefs.getString(KEY_LAST_URL, null)
+        ?.let(UrlPolicy::restorableNotebookUrl)?.takeUnless { it == UrlPolicy.COLAB_HOME }
+
     @Synchronized
-    fun ensureSession(): GeckoSession {
+    private fun ensureSession(initial: String = UrlPolicy.COLAB_HOME): GeckoSession {
         session?.let { return it }
 
         val settings = GeckoSessionSettings.Builder()
@@ -188,17 +192,9 @@ class BrowserSessionHolder(
         session = newSession
         if (backgroundPriority) newSession.setPriorityHint(GeckoSession.PRIORITY_HIGH)
 
-        val restoredUrl = prefs.getString(KEY_LAST_URL, null)
-        val restoredVerified = prefs.getLong(KEY_LAST_VERIFIED, 0L)
-            .takeIf { it > 0L }
-            ?.let(Instant::ofEpochMilli)
-        val initial = restoredUrl
-            ?.let { UrlPolicy.restorableNotebookUrl(it) }
-            ?: UrlPolicy.COLAB_HOME
-
         startup = StartupNavigation(initial)
         currentUrl = initial
-        stateMachine.onProcessRestored(restoredUrl, restoredVerified)
+        stateMachine.onProcessRestored(initial, null)
         _state.update {
             it.copy(
                 currentUrl = initial,
@@ -235,6 +231,13 @@ class BrowserSessionHolder(
                                 if (notebookPort !== port) return
                                 val reply = message as? JSONObject ?: return
                                 val action = reply.optString("action")
+                                if (action == "editorReady") {
+                                    if (reply.optBoolean("handled") && currentOrigin() == "https://colab.research.google.com") {
+                                        _state.update { it.copy(editorReady = true) }
+                                        saveLastUrl(verified = true)
+                                    }
+                                    return
+                                }
                                 if (!reply.optBoolean("handled")) fallbackNotebookAction(action)
                             }
                         })
@@ -395,7 +398,7 @@ class BrowserSessionHolder(
         if (backgroundPriority) target.setPriorityHint(GeckoSession.PRIORITY_HIGH)
         view?.let { bindView(it, target) }
         currentUrl = url
-        _state.update { it.copy(currentUrl = url, browserError = null, isLoading = true) }
+        _state.update { it.copy(currentUrl = url, browserError = null, isLoading = true, editorReady = false) }
         target.loadUri(url)
         diagnostics.record("renderer_reopened", "origin=${Urls.originOf(url)}")
     }
@@ -458,6 +461,11 @@ class BrowserSessionHolder(
         backgroundPriority = enabled
         session?.setPriorityHint(if (enabled) GeckoSession.PRIORITY_HIGH else GeckoSession.PRIORITY_DEFAULT)
         diagnostics.record("background_priority", "enabled=$enabled")
+    }
+
+    fun checkEditor() {
+        if (currentOrigin() != "https://colab.research.google.com" || popupSessions.isNotEmpty()) return
+        runCatching { notebookPort?.postMessage(JSONObject().put("action", "editorReady")) }
     }
 
     fun notebookAction(action: String) {
@@ -624,11 +632,15 @@ class BrowserSessionHolder(
     fun currentOrigin(): String? = Urls.originOf(currentUrl)
 
     private fun loadChecked(url: String) {
+        if (session == null) {
+            ensureSession(url)
+            return
+        }
         val target = ensureSession()
         startup.cancel()
         closeAllPopups("navigate")
         currentUrl = url
-        _state.update { it.copy(currentUrl = url) }
+        _state.update { it.copy(currentUrl = url, editorReady = false, isLoading = true) }
         if (target.isOpen) target.loadUri(url) else reopenNotebook(target, url)
     }
 
@@ -797,6 +809,7 @@ class BrowserSessionHolder(
     private fun saveLastUrl(verified: Boolean) {
         // Do not persist an OAuth redirect or its query/fragment.
         val safeUrl = UrlPolicy.restorableNotebookUrl(currentUrl) ?: return
+        if (safeUrl == UrlPolicy.COLAB_HOME) return
         val editor = prefs.edit().putString(KEY_LAST_URL, safeUrl)
         if (verified) {
             editor.putLong(KEY_LAST_VERIFIED, System.currentTimeMillis())
@@ -816,8 +829,8 @@ class BrowserSessionHolder(
                 if (!startup.observe(url)) return
                 currentUrl = url
                 stateMachine.recordLocation(url)
-                saveLastUrl(verified = false)
-                _state.update { it.copy(currentUrl = url, session = stateMachine.current()) }
+                _state.update { it.copy(currentUrl = url, session = stateMachine.current(),
+                    editorReady = it.editorReady && it.currentUrl.substringBefore('#') == url.substringBefore('#')) }
             } else {
                 findPopup(session)?.let { entry ->
                     entry.url = url
@@ -924,6 +937,7 @@ class BrowserSessionHolder(
         override fun onPageStart(session: GeckoSession, url: String) {
             if (session === this@BrowserSessionHolder.session) {
                 if (!startup.observe(url)) return
+                notebookPort = null
                 currentUrl = url
                 stateMachine.onPageStart(url)
                 _state.update {
@@ -931,6 +945,7 @@ class BrowserSessionHolder(
                         currentUrl = url,
                         isLoading = true,
                         browserError = null,
+                        editorReady = false,
                         session = stateMachine.current(),
                     )
                 }
@@ -957,7 +972,7 @@ class BrowserSessionHolder(
                         session = stateMachine.current(),
                     )
                 }
-                saveLastUrl(verified = success)
+                if (success && _state.value.editorReady) saveLastUrl(verified = true)
                 diagnostics.record(
                     "page_stop",
                     "success=$success origin=${Urls.originOf(currentUrl)}",

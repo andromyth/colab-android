@@ -27,6 +27,7 @@ import com.colabworkspace.browser.PendingDownload
 import com.colabworkspace.browser.PendingFilePrompt
 import com.colabworkspace.ui.ColabWorkspaceTheme
 import com.colabworkspace.ui.WorkspaceRoute
+import com.colabworkspace.ui.WorkspaceHome
 import com.colabworkspace.util.UploadMimeTypes
 import org.mozilla.geckoview.GeckoSession
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
@@ -54,7 +55,10 @@ class MainActivity : ComponentActivity() {
     private var isInPip by mutableStateOf(false)
     private var filePromptId: Long? = null
     private var downloadRequestId: Long? = null
-    private var section by mutableStateOf("notebooks")
+    private var section by mutableStateOf("home")
+    private fun returnToWorkspace() {
+        section = if (app.browser.hasSession) "notebooks" else "home"
+    }
 
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) startBackgroundMode()
@@ -194,7 +198,10 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         filePromptId = savedInstanceState?.getLong("file_prompt", -1L)?.takeIf { it >= 0 }
         downloadRequestId = savedInstanceState?.getLong("download_request", -1L)?.takeIf { it >= 0 }
-        section = savedInstanceState?.getString("workspace_section") ?: "notebooks"
+        returnToWorkspace()
+        savedInstanceState?.getString("workspace_section")?.let {
+            if (it != "notebooks" || app.browser.hasSession) section = it
+        }
         // Android 11+ reports IME insets, so Compose can reserve the keyboard as
         // layout space. On Android 10 (minSdk 29) IME insets are not reported,
         // so keep the classic decor-fits-window behaviour where adjustResize
@@ -204,8 +211,7 @@ class MainActivity : ComponentActivity() {
         } else {
             WindowCompat.setDecorFitsSystemWindows(window, true)
         }
-        app.browser.ensureSession()
-        if (savedInstanceState == null) app.browser.handleIntent(intent)
+        if (savedInstanceState == null && app.browser.handleIntent(intent)) section = "notebooks"
 
         setContent {
             ColabWorkspaceTheme {
@@ -215,7 +221,12 @@ class MainActivity : ComponentActivity() {
                 val browserRequired = isInPip || state.isFullScreen || state.popup != null ||
                     state.pendingFilePrompt != null || state.pendingDownload != null || state.pendingJsPrompt != null
                 when (if (browserRequired) "notebooks" else section) {
-                    "ai" -> com.colabworkspace.ai.AiScreen(app.ai, onBack = { section = "notebooks" },
+                    "home" -> WorkspaceHome(
+                        browser = app.browser,
+                        onSection = { section = it },
+                        onExternal = ::openExternalBrowser,
+                    )
+                    "ai" -> com.colabworkspace.ai.AiScreen(app.ai, onBack = ::returnToWorkspace,
                         onFiles = { section = "files" },
                         onOpenColabModel = {
                             if (app.browser.loadUserInput("https://colab.research.google.com/github/andromyth/colab-android/blob/main/notebooks/Personal_AI.ipynb")) section = "notebooks"
@@ -223,12 +234,12 @@ class MainActivity : ComponentActivity() {
                         backgroundRunning = backgroundRunning,
                         onBackground = ::toggleBackgroundMode)
                     "files" -> com.colabworkspace.drive.FilesScreen(app.ai, app.drive,
-                        onBack = { section = "notebooks" }, onConnect = ::connectDrive,
+                        onBack = ::returnToWorkspace, onConnect = ::connectDrive,
                         onOpenDrive = ::openDriveDirectly, onOAuthSettings = ::openOAuthSettings,
                         signingSha1 = installedSigningSha1())
                     "diagnostics" -> com.colabworkspace.ui.DiagnosticsScreen(
                         app.browser, app.diagnostics, app.trials,
-                        onBack = { section = "notebooks" },
+                        onBack = ::returnToWorkspace,
                         onOpenBatterySettings = { startActivity(Intent(android.provider.Settings.ACTION_BATTERY_SAVER_SETTINGS)) },
                     )
                     else -> WorkspaceRoute(
