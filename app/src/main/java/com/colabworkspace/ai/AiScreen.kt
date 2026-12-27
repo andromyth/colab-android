@@ -158,7 +158,7 @@ fun AiScreen(
     if (colabModel) AlertDialog(
         onDismissRequest = { colabModel = false },
         title = { Text("Run a personal model in Colab") },
-        text = { Text("Opens a real inference notebook: Dolphin 3B with 4-bit T4 GPU inference, or Dolphin 1.5B on CPU. Select the hardware in Runtime, mount your Drive, and run the setup cells. Model files and conversation history stay in your Drive. Save your current notebook before opening. GPU availability is not guaranteed.") },
+        text = { Text("Open the Colab notebook to select Qwen, DeepSeek, UnfilteredAI or Dolphin models for T4 or CPU. Mount Drive and run the setup cells. Model files and conversations are stored in your Drive. Save your current notebook first. T4 availability is not guaranteed.") },
         confirmButton = { TextButton(onClick = { colabModel = false; onOpenColabModel() }) { Text("Open model notebook") } },
         dismissButton = { TextButton(onClick = { colabModel = false }) { Text("Cancel") } },
     )
