@@ -90,4 +90,12 @@ class UrlPolicyTest {
             UrlPolicy.forPopupRequest("javascript:alert(1)") is Urls.Check.Invalid,
         )
     }
+
+    @Test
+    fun persistedNotebookUrlExcludesAuthAndQuery() {
+        org.junit.Assert.assertNull(UrlPolicy.restorableNotebookUrl("https://accounts.google.com/signin?code=secret"))
+        org.junit.Assert.assertNull(UrlPolicy.restorableNotebookUrl("https://example.org/path"))
+        org.junit.Assert.assertEquals("https://colab.research.google.com/drive/abc",
+            UrlPolicy.restorableNotebookUrl("https://colab.research.google.com/drive/abc?state=secret#cell"))
+    }
 }

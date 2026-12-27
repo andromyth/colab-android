@@ -39,8 +39,8 @@ android {
         applicationId = "com.colabworkspace"
         minSdk = 29
         targetSdk = 36
-        versionCode = 3
-        versionName = "1.0.2-phase1"
+        versionCode = 4
+        versionName = "1.1.0-workspace-preview"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "GECKOVIEW_VERSION", "\"${libs.versions.geckoview.get()}\"")
@@ -150,6 +150,7 @@ kotlin {
 
 dependencies {
     implementation(libs.geckoview)
+    implementation("com.google.android.gms:play-services-auth:22.0.0")
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)

@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -89,6 +90,8 @@ fun WorkspaceRoute(
     isInPip: Boolean,
     onPickFile: (PendingFilePrompt) -> Unit,
     onSaveDownload: (PendingDownload) -> Unit,
+    onOpenSection: (String) -> Unit,
+    onExternalBrowser: () -> Unit,
 ) {
     val state by browser.state.collectAsState()
     val imeVisible = WindowInsets.isImeVisible
@@ -100,6 +103,7 @@ fun WorkspaceRoute(
     val snackbarHostState = remember { SnackbarHostState() }
     var showReloadConfirm by rememberSaveable { mutableStateOf(false) }
     var reloadReason by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingViewport by rememberSaveable { mutableStateOf<Boolean?>(null) }
     var headerExpanded by rememberSaveable { mutableStateOf(false) }
     var chromeHidden by rememberSaveable { mutableStateOf(false) }
     var launchedFilePromptId by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -209,11 +213,11 @@ fun WorkspaceRoute(
                             onToggleExpanded = { headerExpanded = !headerExpanded },
                             onToggleViewport = {
                                 val next = !state.desktopViewport
-                                browser.setDesktopViewport(next)
+                                pendingViewport = next
                                 reloadReason = if (next) {
-                                    "Desktop layout enabled. Reload the notebook to apply it?"
+                                    "Switch to desktop layout and reload the notebook?"
                                 } else {
-                                    "Mobile responsive layout enabled. Reload the notebook to apply it?"
+                                    "Switch to mobile layout and reload the notebook?"
                                 }
                                 showReloadConfirm = true
                             },
@@ -221,6 +225,8 @@ fun WorkspaceRoute(
                                 headerExpanded = false
                                 chromeHidden = true
                             },
+                            onOpenSection = onOpenSection,
+                            onExternalBrowser = onExternalBrowser,
                         )
                         if (headerExpanded) {
                             UrlBar(
@@ -273,6 +279,7 @@ fun WorkspaceRoute(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                .consumeWindowInsets(padding)
                 // Reserve the keyboard as real layout space so the web view is
                 // sized to the visible area instead of being covered by the IME.
                 .then(if (edgeToEdge) Modifier.imePadding() else Modifier),
@@ -320,6 +327,7 @@ fun WorkspaceRoute(
             onDismissRequest = {
                 showReloadConfirm = false
                 reloadReason = null
+                pendingViewport = null
             },
             title = { Text("Reload this notebook?") },
             text = {
@@ -332,6 +340,8 @@ fun WorkspaceRoute(
                     onClick = {
                         showReloadConfirm = false
                         reloadReason = null
+                        pendingViewport?.let(browser::setDesktopViewport)
+                        pendingViewport = null
                         browser.reload()
                     },
                 ) { Text("Reload") }
@@ -341,6 +351,7 @@ fun WorkspaceRoute(
                     onClick = {
                         showReloadConfirm = false
                         reloadReason = null
+                        pendingViewport = null
                     },
                 ) { Text("Cancel") }
             },
@@ -370,6 +381,8 @@ private fun CompactTopBar(
     onToggleExpanded: () -> Unit,
     onToggleViewport: () -> Unit,
     onHideChrome: () -> Unit,
+    onOpenSection: (String) -> Unit,
+    onExternalBrowser: () -> Unit,
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surface,
@@ -425,6 +438,8 @@ private fun CompactTopBar(
                 onToggleExpanded = onToggleExpanded,
                 onToggleViewport = onToggleViewport,
                 onHideChrome = onHideChrome,
+                onOpenSection = onOpenSection,
+                onExternalBrowser = onExternalBrowser,
             )
         }
     }
@@ -585,6 +600,8 @@ private fun OverflowMenu(
     onToggleExpanded: () -> Unit,
     onToggleViewport: () -> Unit,
     onHideChrome: () -> Unit,
+    onOpenSection: (String) -> Unit,
+    onExternalBrowser: () -> Unit,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     Box {
@@ -594,6 +611,18 @@ private fun OverflowMenu(
             modifier = Modifier.heightIn(min = 36.dp),
         ) { Text("More") }
         DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+            DropdownMenuItem(text = { Text("Personal AI") }, onClick = {
+                menuOpen = false; onOpenSection("ai")
+            })
+            DropdownMenuItem(text = { Text("Files & Google Drive") }, onClick = {
+                menuOpen = false; onOpenSection("files")
+            })
+            DropdownMenuItem(text = { Text("Diagnostics") }, onClick = {
+                menuOpen = false; onOpenSection("diagnostics")
+            })
+            DropdownMenuItem(text = { Text("Open in external browser") }, onClick = {
+                menuOpen = false; onExternalBrowser()
+            })
             DropdownMenuItem(
                 text = { Text(if (expanded) "Hide URL & status" else "Show URL & status") },
                 onClick = {
@@ -724,8 +753,8 @@ private fun AuthBanner() {
                 fontWeight = FontWeight.SemiBold,
             )
             Text(
-                "A Google sign-in page is open in a separate tab. It will close automatically " +
-                    "when sign-in completes and return you to your notebook.",
+                "Complete sign-in in the page. If Google rejects the embedded browser, " +
+                    "use More → Open in external browser. Consent never triggers an automatic reload.",
                 style = MaterialTheme.typography.bodySmall,
             )
         }

@@ -22,6 +22,10 @@ class ColabWorkspaceApp : Application() {
     lateinit var trials: BackgroundTrialStore
         private set
 
+    // Initialized only when their native section is opened, never in Gecko child processes.
+    val ai by lazy { com.colabworkspace.ai.AiController(this) }
+    val drive by lazy { com.colabworkspace.drive.DriveController(this) }
+
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
