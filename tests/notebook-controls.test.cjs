@@ -14,15 +14,21 @@ function element(text, {button = false, scroll = false, bottom = false} = {}) {
     overflowY: scroll ? "auto" : "visible",
   };
 }
-function setup(items) {
+function setup(items, {width = 360, height = 640, path = "/drive/test"} = {}) {
   let listener, result;
   const port = { onMessage: {addListener(fn) { listener = fn; }}, postMessage(msg) { result = msg; } };
+  const listeners = {};
+  const screen = {width, height, availWidth: width};
+  const meta = {content: "width=device-width", getAttribute(){return this.content;}, setAttribute(_,v){this.content=v;}};
   vm.runInNewContext(script, { browser: {runtime: {connectNative: () => port}},
-    document: {querySelectorAll: () => items, scrollingElement: null},
+    document: {querySelectorAll: () => items, scrollingElement: null, head: {}, querySelector: () => meta},
+    screen, location: {pathname: path}, window: {addEventListener(name, fn){listeners[name]=fn;}},
     innerWidth: 360, innerHeight: 640,
-    getComputedStyle: e => ({display: "block", visibility: "visible", overflowY: e.overflowY}),
+    getComputedStyle: e => ({display: "block", visibility: "visible", overflowY: e.overflowY, overflowX: e.overflowX}),
   });
-  return action => { listener({action}); return result.handled; };
+  const act = action => { listener({action}); return result.handled; };
+  Object.assign(act,{screen, meta, listeners});
+  return act;
 }
 test("Editor and Run all are explicit actions", () => {
   const notebook = element("Notebook", {button:true}), run = element("Run all", {button:true});
@@ -48,4 +54,31 @@ test("missing and disabled controls are not clicked", () => {
   assert.equal(action("runAll"), false);
   assert.equal(blocked.clicked, undefined);
   assert.equal(action("notebook"), false);
+});
+
+test("portrait fits toolbar; normal mode restores original viewport", () => {
+  const action = setup([]);
+  assert.match(action.meta.content, /width=1180/);
+  assert.equal(action("normal"), true);
+  assert.equal(action.meta.content, "width=device-width");
+  assert.equal(action("fit"), true);
+  assert.match(action.meta.content, /width=1180/);
+});
+test("auto fit restores viewport on landscape rotation", () => {
+  const action = setup([]);
+  Object.assign(action.screen, {width:640,height:360,availWidth:640});
+  action.listeners.resize();
+  assert.equal(action.meta.content, "width=device-width");
+});
+test("portrait can invoke rendered toolbar controls outside viewport", () => {
+  const connect = element("Connect", {button:true});
+  connect.getBoundingClientRect = () => ({width: 100,height: 30,left: 700,right: 800,top: 0,bottom: 30});
+  const action = setup([connect]);
+  assert.equal(action("connect"), true);
+  assert.equal(connect.clicked,true);
+});
+test("home page remains unmodified", () => {
+  const action = setup([], {path: "/"});
+  assert.equal(action("fit"), false);
+  assert.equal(action.meta.content,"width=device-width");
 });

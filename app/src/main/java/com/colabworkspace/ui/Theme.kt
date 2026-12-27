@@ -1,6 +1,9 @@
 package com.colabworkspace.ui
 
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.Surface
+import androidx.compose.ui.Modifier
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
@@ -35,6 +38,14 @@ fun ColabWorkspaceTheme(content: @Composable () -> Unit) {
     MaterialTheme(
         colorScheme = if (isSystemInDarkTheme()) DarkColors else LightColors,
         typography = Typography(),
-        content = content,
-    )
+    ) {
+        // MaterialTheme alone does not provide LocalContentColor. Native screens
+        // composed without a Scaffold/Surface otherwise inherit black text.
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = MaterialTheme.colorScheme.surface,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+            content = content,
+        )
+    }
 }

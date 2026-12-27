@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.res.Configuration
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -95,6 +96,7 @@ data class BrowserViewState(
     val pendingDownload: PendingDownload? = null,
     val pendingJsPrompt: PendingJsPrompt? = null,
     val message: UiMessage? = null,
+    val browserError: String? = null,
 )
 
 /**
@@ -246,21 +248,30 @@ class BrowserSessionHolder(
         return newSession
     }
 
+    /** GeckoView requires explicit release before a different session is set. */
+    private fun bindView(view: GeckoView, target: GeckoSession?) {
+        if (view.session === target) return
+        if (view.session != null) view.releaseSession()
+        if (target != null) view.setSession(target)
+    }
+
     fun attach(view: GeckoView) {
         val active = activeSession()
-        currentView = WeakReference(view)
-        if (view.session !== active) {
-            view.setSession(active)
+        currentView?.get()?.let { previous ->
+            if (previous !== view) bindView(previous, null)
         }
+        currentView = WeakReference(view)
+        bindView(view, active)
         view.setDynamicToolbarMaxHeight(0)
     }
 
     fun detach(view: GeckoView) {
         if (currentView?.get() === view) currentView = null
-        val attached = view.session
-        if (attached != null && (attached === session || popupSessions.any { it.session === attached })) {
-            view.releaseSession()
-        }
+        bindView(view, null)
+    }
+
+    fun configurationChanged(config: Configuration) {
+        if (session != null) runtime.configurationChanged(config)
     }
 
     fun setForeground(isForeground: Boolean) {
@@ -353,7 +364,36 @@ class BrowserSessionHolder(
 
     fun reload() {
         diagnostics.record("reload_user_initiated", "origin=${Urls.originOf(currentUrl)}")
-        session?.reload()
+        val target = ensureSession()
+        if (!target.isOpen) {
+            // Gecko explicitly closes a session on renderer crash/kill. reload()
+            // cannot resurrect its window. Reopen only after the user's request.
+            val retry = UrlPolicy.restorableNotebookUrl(currentUrl)
+                ?: prefs.getString(KEY_LAST_URL, null)?.let(UrlPolicy::restorableNotebookUrl)
+                ?: UrlPolicy.COLAB_HOME
+            reopenNotebook(target, retry)
+        } else if (_state.value.session.browser.status == com.colabworkspace.session.SessionStatus.ERROR) {
+            // A failed load may leave a blank/error document as the current page.
+            // Retry the intended notebook URL rather than reloading that blank page.
+            val retry = UrlPolicy.restorableNotebookUrl(currentUrl)
+            if (retry != null) target.loadUri(retry) else target.reload()
+        } else target.reload()
+    }
+
+    private fun reopenNotebook(target: GeckoSession, url: String) {
+        closeAllPopups("recover_renderer")
+        notebookPort = null
+        dismissPromptsFor(target)
+        publish()
+        val view = currentView?.get()
+        view?.let { bindView(it, null) }
+        target.open(runtime)
+        if (backgroundPriority) target.setPriorityHint(GeckoSession.PRIORITY_HIGH)
+        view?.let { bindView(it, target) }
+        currentUrl = url
+        _state.update { it.copy(currentUrl = url, browserError = null, isLoading = true) }
+        target.loadUri(url)
+        diagnostics.record("renderer_reopened", "origin=${Urls.originOf(url)}")
     }
 
     fun reloadPopup() {
@@ -421,7 +461,7 @@ class BrowserSessionHolder(
             publishMessage("Open a Colab notebook first.")
             return
         }
-        if (action in setOf("notebook", "runAll", "up", "down")) {
+        if (action in setOf("notebook", "run", "runAll", "up", "down", "left", "right", "fit", "normal", "connect", "copyDrive", "runtimeMenu", "fileMenu", "addCode", "interrupt")) {
             val port = notebookPort
             if (port != null && runCatching { port.postMessage(JSONObject().put("action", action)) }.isSuccess) return
         }
@@ -443,7 +483,10 @@ class BrowserSessionHolder(
             }
             "up" -> sendKey(KeyEvent.KEYCODE_PAGE_UP)
             "down" -> sendKey(KeyEvent.KEYCODE_PAGE_DOWN)
+            "left", "right" -> publishMessage("Try Fit to show the toolbar, or swipe sideways in the page.")
+            "fit", "normal" -> publishMessage("Fit controls unavailable. Use More → Switch to desktop layout, or open in your browser.")
             "notebook" -> publishMessage("Tap Notebook or close Gemini with × to reveal the cells.")
+            else -> publishMessage("This control was not available on the current page. Try Fit, then the Colab menu.")
         }
     }
 
@@ -580,7 +623,8 @@ class BrowserSessionHolder(
         closeAllPopups("navigate")
         currentUrl = url
         _state.update { it.copy(currentUrl = url) }
-        ensureSession().loadUri(url)
+        val target = ensureSession()
+        if (target.isOpen) target.loadUri(url) else reopenNotebook(target, url)
     }
 
     private fun activeSession(): GeckoSession = popupSessions.lastOrNull()?.session ?: ensureSession()
@@ -634,11 +678,9 @@ class BrowserSessionHolder(
             isAuth = Urls.originOf(url) == AUTH_ORIGIN,
         )
         popupSessions.add(entry)
-        runOnMain {
-            currentView?.get()?.let { view ->
-                if (view.session !== popup) {
-                    view.setSession(popup)
-                }
+        mainHandler.post {
+            if (popupSessions.lastOrNull()?.session === popup) {
+                currentView?.get()?.let { view -> bindView(view, popup) }
             }
         }
         diagnostics.record(
@@ -658,11 +700,7 @@ class BrowserSessionHolder(
             val next = popupSessions.lastOrNull()?.session ?: session
             currentView?.get()?.let { view ->
                 if (view.session === removed.session) {
-                    if (next != null) {
-                        view.setSession(next)
-                    } else {
-                        view.releaseSession()
-                    }
+                    bindView(view, next)
                 }
             }
             runCatching {
@@ -858,7 +896,8 @@ class BrowserSessionHolder(
                     "category=${error.category} code=${error.code} origin=${origin ?: "unknown"}",
                 )
                 stateMachine.onPageStop(false)
-                _state.update { it.copy(isLoading = false, session = stateMachine.current()) }
+                _state.update { it.copy(isLoading = false, session = stateMachine.current(),
+                    browserError = "Page load failed (category ${error.category}, code ${error.code}).") }
             } else {
                 diagnostics.record(
                     "popup_load_error",
@@ -883,6 +922,7 @@ class BrowserSessionHolder(
                     it.copy(
                         currentUrl = url,
                         isLoading = true,
+                        browserError = null,
                         session = stateMachine.current(),
                     )
                 }
@@ -904,6 +944,7 @@ class BrowserSessionHolder(
                 _state.update {
                     it.copy(
                         isLoading = false,
+                        browserError = if (success) null else it.browserError ?: "The page did not finish loading.",
                         session = stateMachine.current(),
                     )
                 }
@@ -1000,9 +1041,14 @@ class BrowserSessionHolder(
                 publishMessage("The popup window crashed. Returned to your notebook.")
                 return
             }
+            if (session !== this@BrowserSessionHolder.session) return
+            notebookPort = null
+            dismissPromptsFor(session)
+            publish()
             diagnostics.record("renderer_crash", "state=content_process_crashed")
             stateMachine.onRendererCrash("crashed")
-            _state.update { it.copy(session = stateMachine.current()) }
+            _state.update { it.copy(session = stateMachine.current(), isLoading = false,
+                browserError = "The browser renderer crashed. Reload reopens the session.") }
             publishMessage("The renderer crashed. Reload the notebook to restore the page.")
         }
 
@@ -1013,9 +1059,14 @@ class BrowserSessionHolder(
                 publishMessage("The popup window was stopped by the system. Returned to your notebook.")
                 return
             }
+            if (session !== this@BrowserSessionHolder.session) return
+            notebookPort = null
+            dismissPromptsFor(session)
+            publish()
             diagnostics.record("renderer_kill", "state=content_process_killed")
             stateMachine.onRendererCrash("killed")
-            _state.update { it.copy(session = stateMachine.current()) }
+            _state.update { it.copy(session = stateMachine.current(), isLoading = false,
+                browserError = "Android stopped the renderer. Reload reopens the session.") }
             publishMessage("The renderer was stopped by the system. Reload to restore the page.")
         }
     }

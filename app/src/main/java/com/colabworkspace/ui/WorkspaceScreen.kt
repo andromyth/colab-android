@@ -61,6 +61,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -96,6 +97,8 @@ fun WorkspaceRoute(
     onBackground: () -> Unit,
 ) {
     val state by browser.state.collectAsState()
+    val config = LocalConfiguration.current
+    val wide = config.screenWidthDp >= 680 && config.fontScale <= 1.2f
     val imeVisible = WindowInsets.isImeVisible
     // Android 11+ is edge-to-edge and reports IME insets, so the keyboard is
     // reserved as layout space here. Android 10 keeps the classic
@@ -266,22 +269,37 @@ fun WorkspaceRoute(
                 ) {
                     HorizontalDivider()
                     if (activePopup == null) {
-                        val isColab = com.colabworkspace.util.Urls.originOf(state.currentUrl) == "https://colab.research.google.com"
-                        // Two compact, non-scrolling rows: the important controls
-                        // never disappear beyond the width of a portrait phone.
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            WorkspaceAction("Editor", Modifier.weight(1f), isColab) { browser.notebookAction("notebook") }
-                            WorkspaceAction("Run cell", Modifier.weight(1f), isColab) { browser.notebookAction("run") }
-                            WorkspaceAction("Run all", Modifier.weight(1f), isColab) { showRunAllConfirm = true }
-                            WorkspaceAction("↑", Modifier.weight(.55f), isColab) { browser.notebookAction("up") }
-                            WorkspaceAction("↓", Modifier.weight(.55f), isColab) { browser.notebookAction("down") }
+                        val isColab = Urls.originOf(state.currentUrl) == "https://colab.research.google.com"
+                        val canUseNotebook = isColab && !state.isLoading &&
+                            state.session.browser.status != SessionStatus.ERROR &&
+                            state.session.browser.status != SessionStatus.OFFLINE
+                        val askBackground = {
+                            if (backgroundRunning) onBackground() else showBackgroundConfirm = true
                         }
+                        val askReload = {
+                            reloadReason = null
+                            showReloadConfirm = true
+                        }
+                        // One row in a wide window preserves scarce vertical notebook space.
+                        // Two rows on phones keep every action within the physical screen.
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            WorkspaceAction("Run cell", Modifier.weight(1f), canUseNotebook) { browser.notebookAction("run") }
+                            WorkspaceAction("Run all", Modifier.weight(1f), canUseNotebook) { showRunAllConfirm = true }
+                            WorkspaceAction("↑", Modifier.weight(.55f), canUseNotebook) { browser.notebookAction("up") }
+                            WorkspaceAction("↓", Modifier.weight(.55f), canUseNotebook) { browser.notebookAction("down") }
+                            NotebookActionsMenu(Modifier.weight(1f), browser, canUseNotebook, askReload, onExternalBrowser)
+                            if (wide) {
+                                WorkspaceAction("Editor", Modifier.weight(1f), canUseNotebook) { browser.notebookAction("notebook") }
+                                WorkspaceAction("AI", Modifier.weight(.7f)) { onOpenSection("ai") }
+                                WorkspaceAction("Drive", Modifier.weight(.8f)) { onOpenSection("files") }
+                                WorkspaceAction(if (backgroundRunning) "Stop BG" else "BG", Modifier.weight(.8f), onClick = askBackground)
+                            }
+                        }
+                        if (!wide) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            WorkspaceAction("Editor", Modifier.weight(1f), canUseNotebook) { browser.notebookAction("notebook") }
                             WorkspaceAction("AI Models", Modifier.weight(1f)) { onOpenSection("ai") }
                             WorkspaceAction("Drive", Modifier.weight(.8f)) { onOpenSection("files") }
-                            WorkspaceAction(if (backgroundRunning) "BG on · Stop" else "Background", Modifier.weight(1.25f)) {
-                                if (backgroundRunning) onBackground() else showBackgroundConfirm = true
-                            }
+                            WorkspaceAction(if (backgroundRunning) "Stop BG" else "Background", Modifier.weight(1.3f), onClick = askBackground)
                         }
                     }
                     if (activePopup != null || headerExpanded) BrowserToolbar(
@@ -328,6 +346,8 @@ fun WorkspaceRoute(
                 when (state.session.browser.status) {
                     SessionStatus.AUTH_REQUIRED -> AuthBanner()
                     SessionStatus.ERROR -> ErrorBanner(
+                        detail = state.browserError,
+                        onOpenExternal = onExternalBrowser,
                         onReload = {
                             reloadReason = null
                             showReloadConfirm = true
@@ -409,9 +429,45 @@ fun WorkspaceRoute(
 
 @Composable
 private fun WorkspaceAction(label: String, modifier: Modifier, enabled: Boolean = true, onClick: () -> Unit) {
-    TextButton(onClick = onClick, enabled = enabled, modifier = modifier.heightIn(min = 42.dp),
-        contentPadding = PaddingValues(horizontal = 1.dp, vertical = 2.dp)) {
-        Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
+    TextButton(onClick = onClick, enabled = enabled, modifier = modifier.heightIn(min = 48.dp),
+        contentPadding = PaddingValues(horizontal = 2.dp, vertical = 2.dp)) {
+        Text(label, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
+    }
+}
+
+@Composable
+private fun NotebookActionsMenu(
+    modifier: Modifier,
+    browser: BrowserSessionHolder,
+    notebookReady: Boolean,
+    onReload: () -> Unit,
+    onOpenExternal: () -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Box(modifier) {
+        WorkspaceAction("Actions", Modifier.fillMaxWidth()) { expanded = true }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            listOf(
+                "Fit full Colab toolbar" to "fit",
+                "Restore normal zoom" to "normal",
+                "Scroll left" to "left",
+                "Scroll right" to "right",
+                "Connect to runtime" to "connect",
+                "Runtime menu / GPU" to "runtimeMenu",
+                "Copy notebook to Drive" to "copyDrive",
+                "File menu" to "fileMenu",
+                "Add code cell" to "addCode",
+                "Interrupt execution" to "interrupt",
+            ).forEach { (label, action) ->
+                DropdownMenuItem(text = { Text(label) }, enabled = notebookReady, onClick = {
+                    expanded = false
+                    browser.notebookAction(action)
+                })
+            }
+            HorizontalDivider()
+            DropdownMenuItem(text = { Text("Reload notebook") }, onClick = { expanded = false; onReload() })
+            DropdownMenuItem(text = { Text("Open in external browser") }, onClick = { expanded = false; onOpenExternal() })
+        }
     }
 }
 
@@ -828,7 +884,7 @@ private fun AuthBanner() {
 }
 
 @Composable
-private fun ErrorBanner(onReload: () -> Unit) {
+private fun ErrorBanner(detail: String?, onReload: () -> Unit, onOpenExternal: () -> Unit) {
     Card(
         modifier = Modifier
             .fillMaxWidth()
@@ -840,14 +896,13 @@ private fun ErrorBanner(onReload: () -> Unit) {
         Column(modifier = Modifier.padding(10.dp)) {
             Text("Browser error", fontWeight = FontWeight.SemiBold)
             Text(
-                "The page is not verified. Reload is user-initiated; no cells are run automatically.",
+                detail ?: "The page did not load. Reload does not run notebook cells.",
                 style = MaterialTheme.typography.bodySmall,
             )
-            TextButton(
-                onClick = onReload,
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                modifier = Modifier.heightIn(min = 34.dp),
-            ) { Text("Reload") }
+            Row {
+                TextButton(onClick = onReload) { Text("Reload") }
+                TextButton(onClick = onOpenExternal) { Text("Open in browser") }
+            }
         }
     }
 }

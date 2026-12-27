@@ -1,5 +1,8 @@
 package com.colabworkspace.drive
 
+import android.content.ClipData
+import android.content.Intent
+import android.provider.OpenableColumns
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -22,7 +25,10 @@ import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun FilesScreen(ai: AiController, drive: DriveController, onBack: () -> Unit, onConnect: () -> Unit) {
+fun FilesScreen(
+    ai: AiController, drive: DriveController, onBack: () -> Unit, onConnect: () -> Unit,
+    onOpenDrive: () -> Unit, onOAuthSettings: () -> Unit, signingSha1: String,
+) {
     val state by drive.state.collectAsState()
     val chatBusy by ai.busy.collectAsState()
     val chatLoading by ai.loading.collectAsState()
@@ -35,6 +41,20 @@ fun FilesScreen(ai: AiController, drive: DriveController, onBack: () -> Unit, on
     var selectedDownloadId by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedRestore by remember { mutableStateOf<DriveFile?>(null) }
     var sourceUri by rememberSaveable { mutableStateOf<String?>(null) }
+    var showOAuthDetails by rememberSaveable { mutableStateOf(false) }
+
+    val shareUpload = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            val share = Intent(Intent.ACTION_SEND).apply {
+                type = context.contentResolver.getType(uri) ?: "application/octet-stream"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                clipData = ClipData.newRawUri("Selected file", uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            runCatching { context.startActivity(Intent.createChooser(share, "Choose Google Drive to upload")) }
+                .onFailure { localStatus = "No app can receive the selected file. Use the Drive web/app button." }
+        }
+    }
 
     val upload = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) drive.upload(uri)
@@ -68,7 +88,11 @@ fun FilesScreen(ai: AiController, drive: DriveController, onBack: () -> Unit, on
     val pickCopy = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             sourceUri = uri.toString()
-            runCatching { saveCopy.launch("uploaded-file") }.onFailure {
+            val name = runCatching {
+                context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                    ?.use { if (it.moveToFirst()) it.getString(0) else null }
+            }.getOrNull()?.takeIf { it.isNotBlank() } ?: "uploaded-file"
+            runCatching { saveCopy.launch(name.take(160)) }.onFailure {
                 sourceUri = null; localStatus = "No compatible destination picker."
             }
         }
@@ -113,7 +137,7 @@ fun FilesScreen(ai: AiController, drive: DriveController, onBack: () -> Unit, on
     }
 
     BackHandler(onBack = onBack)
-    val idle = !state.busy && !localBusy
+    val idle = !state.busy && !state.authorizing && !localBusy
     val validNewSecret = passphrase.length >= 12 && passphrase == confirm
     Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).imePadding().padding(horizontal = 12.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -121,22 +145,47 @@ fun FilesScreen(ai: AiController, drive: DriveController, onBack: () -> Unit, on
             Text("Files & Drive", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
         }
         if (!idle) LinearProgressIndicator(Modifier.fillMaxWidth())
-        if (state.message.isNotBlank()) Text(state.message, style = MaterialTheme.typography.bodySmall)
+        if (state.message.isNotBlank()) Text(state.message, style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.padding(vertical = 4.dp))
         if (localStatus.isNotBlank()) Text(localStatus, style = MaterialTheme.typography.bodySmall)
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp),
             contentPadding = PaddingValues(vertical = 12.dp)) {
             item {
                 Text("Google Drive", style = MaterialTheme.typography.titleMedium)
-                Text("Connect the Google account you want to use. Files are stored in ColabAndroidWorkspace; this is separate from Colab's VM mount.",
+                Text("Connect Google for app-created Drive files and backups. Colab's runtime mount is separate.",
                     style = MaterialTheme.typography.bodySmall)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (state.connected) {
                         Button(onClick = drive::refresh, enabled = idle) { Text("Refresh") }
                         TextButton(onClick = drive::disconnect, enabled = idle) { Text("Disconnect") }
-                    } else Button(onClick = onConnect, enabled = idle) { Text("Connect Google") }
+                    } else Button(onClick = onConnect, enabled = idle) {
+                        Text(if (state.authorizing) "Waiting for Google…" else "Connect Google")
+                    }
                 }
                 if (state.connected) Button(onClick = { upload.launch(arrayOf("*/*")) }, enabled = idle,
                     modifier = Modifier.fillMaxWidth()) { Text("Upload a file to Drive") }
+                OutlinedButton(onClick = onOpenDrive, modifier = Modifier.fillMaxWidth()) { Text("Open Google Drive") }
+                OutlinedButton(onClick = { shareUpload.launch(arrayOf("*/*")) }, enabled = idle,
+                    modifier = Modifier.fillMaxWidth()) { Text("Upload via Drive app") }
+                Text("The Drive app or system browser can access your account independently of app-specific OAuth.",
+                    style = MaterialTheme.typography.bodySmall)
+                TextButton(onClick = { showOAuthDetails = !showOAuthDetails }) {
+                    Text(if (showOAuthDetails) "Hide OAuth setup" else "OAuth setup / signing fingerprint")
+                }
+                if (showOAuthDetails) {
+                    Surface(color = MaterialTheme.colorScheme.surfaceVariant,
+                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("For direct API connection, enable Google Drive API in your Google Cloud project, configure consent, and register an Android OAuth client with this exact installed APK identity.")
+                            SelectionContainer {
+                                Text("Package: ${context.packageName}\nSigning SHA-1: $signingSha1")
+                            }
+                            Text("If consent is in testing, add your Google account as a test user.")
+                            TextButton(onClick = onOAuthSettings) { Text("Open Google Cloud credentials") }
+                        }
+                    }
+                }
                 OutlinedButton(onClick = { pickCopy.launch(arrayOf("*/*")) }, enabled = idle,
                     modifier = Modifier.fillMaxWidth()) { Text("Copy file using Android picker") }
                 Text("Choose Drive in the system picker if your device exposes its provider.", style = MaterialTheme.typography.labelSmall)

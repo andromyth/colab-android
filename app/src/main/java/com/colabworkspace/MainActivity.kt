@@ -33,6 +33,10 @@ import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.AuthorizationResult
 import com.google.android.gms.auth.api.identity.Identity
 import com.google.android.gms.common.api.Scope
+import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.GoogleApiAvailability
+import com.google.android.gms.common.ConnectionResult
+import com.colabworkspace.drive.DriveAuthorizationStatus
 import com.colabworkspace.drive.DriveController
 
 /**
@@ -79,38 +83,74 @@ class MainActivity : ComponentActivity() {
     private val driveAuthorization =
         registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
             val data = result.data
-            if (result.resultCode != Activity.RESULT_OK || data == null) {
-                app.drive.authError("Drive authorization was cancelled.")
-            } else {
-                runCatching { Identity.getAuthorizationClient(this).getAuthorizationResultFromIntent(data) }
-                    .onSuccess(::acceptDriveAuthorization)
-                    .onFailure { app.drive.authError("Google Drive authorization failed. Check OAuth configuration.") }
+            if (data == null) {
+                app.drive.authError(DriveAuthorizationStatus.message(null, result.resultCode != Activity.RESULT_OK))
+                return@registerForActivityResult
             }
+            // Google can supply an ApiException/status even for a cancelled
+            // activity. Decode the result before classifying the failure.
+            runCatching { Identity.getAuthorizationClient(this).getAuthorizationResultFromIntent(data) }
+                .onSuccess { authorization ->
+                    if (result.resultCode == Activity.RESULT_OK) acceptDriveAuthorization(authorization)
+                    else app.drive.authError(DriveAuthorizationStatus.message(null, cancelled = true))
+                }
+                .onFailure { reportDriveAuthFailure(it, result.resultCode != Activity.RESULT_OK) }
         }
+
+    private fun reportDriveAuthFailure(error: Throwable, cancelled: Boolean = false) {
+        val code = (error as? ApiException)?.statusCode
+        app.diagnostics.record("drive_authorization_failed", "status=${code ?: "unknown"} cancelled=$cancelled")
+        app.drive.authError(DriveAuthorizationStatus.message(code, cancelled))
+    }
 
     private fun acceptDriveAuthorization(result: AuthorizationResult) {
         val token = result.accessToken
         if (token.isNullOrBlank() || DriveController.SCOPE !in result.grantedScopes) {
-            app.drive.authError("Google Drive permission was not granted.")
+            app.drive.authError("Google did not grant the required Drive file permission. Retry consent or use Drive directly.")
         } else app.drive.connect(token)
     }
 
     private fun connectDrive() {
-        if (app.drive.state.value.busy) return
+        if (!app.drive.beginAuthorization()) return
+        val services = GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(this)
+        if (services != ConnectionResult.SUCCESS) {
+            app.drive.authError("Google Play services unavailable (status $services). Update Play services or open Drive directly.")
+            return
+        }
         val request = AuthorizationRequest.builder()
             .setRequestedScopes(listOf(Scope(DriveController.SCOPE))).build()
-        Identity.getAuthorizationClient(this).authorize(request)
-            .addOnSuccessListener { result ->
-                val pending = result.pendingIntent
-                if (result.hasResolution() && pending != null) {
-                    runCatching { driveAuthorization.launch(IntentSenderRequest.Builder(pending.intentSender).build()) }
-                        .onFailure { app.drive.authError("Google authorization screen could not be opened.") }
-                } else acceptDriveAuthorization(result)
-            }
-            .addOnFailureListener {
-                app.drive.authError("Google authorization unavailable. Check Play services and OAuth client setup; manual file backup remains available.")
-            }
+        runCatching {
+            Identity.getAuthorizationClient(this).authorize(request)
+                .addOnSuccessListener { result ->
+                    if (result.hasResolution()) {
+                        val pending = result.pendingIntent
+                        if (pending == null) app.drive.authError("Google returned a missing consent request. Retry.")
+                        else runCatching {
+                            driveAuthorization.launch(IntentSenderRequest.Builder(pending.intentSender).build())
+                        }.onFailure { reportDriveAuthFailure(it) }
+                    } else acceptDriveAuthorization(result)
+                }
+                .addOnFailureListener { reportDriveAuthFailure(it) }
+        }.onFailure { reportDriveAuthFailure(it) }
     }
+
+    private fun openDriveDirectly() {
+        openExternalUrl("https://drive.google.com/drive/my-drive", "Open Google Drive")
+    }
+
+    private fun openOAuthSettings() {
+        openExternalUrl("https://console.cloud.google.com/apis/credentials", "Open Google Cloud OAuth settings")
+    }
+
+    private fun installedSigningSha1(): String = runCatching {
+        @Suppress("DEPRECATION")
+        val info = packageManager.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+        val certs = info.signingInfo?.apkContentsSigners.orEmpty()
+        certs.joinToString("\n") { signature ->
+            java.security.MessageDigest.getInstance("SHA-1").digest(signature.toByteArray())
+                .joinToString(":") { byte -> "%02X".format(byte.toInt() and 0xff) }
+        }.ifBlank { "Unavailable" }
+    }.getOrDefault("Unavailable")
 
     private val singleFilePicker =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -183,7 +223,9 @@ class MainActivity : ComponentActivity() {
                         backgroundRunning = backgroundRunning,
                         onBackground = ::toggleBackgroundMode)
                     "files" -> com.colabworkspace.drive.FilesScreen(app.ai, app.drive,
-                        onBack = { section = "notebooks" }, onConnect = ::connectDrive)
+                        onBack = { section = "notebooks" }, onConnect = ::connectDrive,
+                        onOpenDrive = ::openDriveDirectly, onOAuthSettings = ::openOAuthSettings,
+                        signingSha1 = installedSigningSha1())
                     "diagnostics" -> com.colabworkspace.ui.DiagnosticsScreen(
                         app.browser, app.diagnostics, app.trials,
                         onBack = { section = "notebooks" },
@@ -215,6 +257,11 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         if (app.browser.handleIntent(intent)) section = "notebooks"
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        app.browser.configurationChanged(newConfig)
     }
 
     override fun onResume() {
@@ -313,8 +360,12 @@ class MainActivity : ComponentActivity() {
     private fun openExternalBrowser() {
         val url = com.colabworkspace.browser.UrlPolicy.restorableNotebookUrl(app.browser.state.value.currentUrl)
             ?: com.colabworkspace.browser.UrlPolicy.COLAB_HOME
+        openExternalUrl(url, "Open in browser")
+    }
+
+    private fun openExternalUrl(url: String, title: String) {
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
-        val chooser = Intent.createChooser(intent, "Open in browser").putExtra(
+        val chooser = Intent.createChooser(intent, title).putExtra(
             Intent.EXTRA_EXCLUDE_COMPONENTS, arrayOf(ComponentName(this, MainActivity::class.java)),
         )
         try { startActivity(chooser) } catch (_: ActivityNotFoundException) {

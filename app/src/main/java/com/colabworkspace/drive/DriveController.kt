@@ -19,6 +19,7 @@ import java.time.Instant
 
 data class DriveState(
     val connected: Boolean = false, val busy: Boolean = false, val message: String = "",
+    val authorizing: Boolean = false,
     val files: List<DriveFile> = emptyList(), val autoBackup: Boolean = false,
 )
 
@@ -33,14 +34,23 @@ class DriveController(private val context: Context) {
     private var autoSecret: CharArray? = null
     private var lastBackupHash: ByteArray? = null
 
-    fun authError(message: String) { _state.value = _state.value.copy(message = message) }
+    fun beginAuthorization(): Boolean {
+        if (_state.value.busy || _state.value.authorizing) return false
+        _state.value = _state.value.copy(authorizing = true, message = "Waiting for Google account consent…")
+        return true
+    }
+
+    fun authError(message: String) {
+        _state.value = _state.value.copy(message = message, authorizing = false)
+    }
 
     fun connect(accessToken: String) {
         if (_state.value.busy) return
         disableAuto()
         token = accessToken
         folder = null
-        _state.value = DriveState(connected = true, message = "Google authorized. Opening app workspace…")
+        // Consent is not a verified connection. Wait for the first API list.
+        _state.value = DriveState(message = "Google authorized. Opening app workspace…")
         refresh()
     }
 
@@ -63,14 +73,18 @@ class DriveController(private val context: Context) {
                 val root = folder ?: withContext(Dispatchers.IO) { api.workspace() }.also { folder = it }
                 work(api, root)
                 val items = withContext(Dispatchers.IO) { api.files(root) }
-                _state.value = _state.value.copy(files = items, message = success)
+                _state.value = _state.value.copy(connected = true, files = items, message = success)
             } catch (e: DriveException) {
                 if (e.status == 401) {
                     token = null
                     folder = null
                     disableAuto()
                     _state.value = _state.value.copy(connected = false, files = emptyList(), message = "Google authorization expired. Reconnect.")
-                } else authError("Drive HTTP ${e.status}. Check permission, quota or network and retry.")
+                } else authError(when (e.status) {
+                    403 -> "Drive HTTP 403. Check that Google Drive API is enabled in the OAuth project and that the account is permitted to use it."
+                    429 -> "Drive HTTP 429. Google rate limit reached; wait and retry."
+                    else -> "Drive HTTP ${e.status}. Check permission, quota or network and retry."
+                })
             } catch (_: Exception) {
                 authError("Operation failed. Check file access, recovery passphrase, storage and connection; retry if appropriate.")
             } finally {
