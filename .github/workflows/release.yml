@@ -37,6 +37,29 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Allocate next single-digit release version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$GITHUB_REPOSITORY/tags?per_page=100" --jq '.[].name' > "$RUNNER_TEMP/colab-tags.txt"
+          highest=110
+          while IFS= read -r tag; do
+            if [[ "$tag" =~ ^v?([0-9])\.([0-9])\.([0-9])(-[a-zA-Z0-9.-]+)?$ ]]; then
+              value=$((100 * ${BASH_REMATCH[1]} + 10 * ${BASH_REMATCH[2]} + ${BASH_REMATCH[3]}))
+              if (( value > highest )); then highest=$value; fi
+            fi
+          done < "$RUNNER_TEMP/colab-tags.txt"
+          if (( highest >= 999 )); then
+            echo "::error::Single-digit version space exhausted at 9.9.9"
+            exit 1
+          fi
+          next=$((highest + 1))
+          version="$((next / 100)).$((next / 10 % 10)).$((next % 10))"
+          echo "Allocating v$version (Android versionCode $next)"
+          printf 'RELEASE_VERSION_NAME=%s\nRELEASE_VERSION_CODE=%s\n' "$version" "$next" >> "$GITHUB_ENV"
+
       - name: Set up JDK 21
         uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
         with:
@@ -92,13 +115,14 @@ jobs:
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ANDROID_KEYSTORE_PATH"
           unset ANDROID_KEYSTORE_BASE64
           chmod +x gradlew
-          ./gradlew --no-daemon lintDebug testDebugUnitTest assembleRelease
+          ./gradlew --no-daemon -PreleaseVersionName="$RELEASE_VERSION_NAME" -PreleaseVersionCode="$RELEASE_VERSION_CODE" lintDebug testDebugUnitTest assembleRelease
 
       - name: Verify all APKs against configured keystore signer
         shell: bash
         run: |
           set -euo pipefail
           apksigner="$ANDROID_HOME/build-tools/37.0.0/apksigner"
+          aapt2="$ANDROID_HOME/build-tools/37.0.0/aapt2"
           certs() {
             "$apksigner" verify --print-certs "$1" | sed -nE 's/^[[:space:]]*(Signer #[0-9]+|V[0-9.]+ Signer( #[0-9]+)?):?[[:space:]]+certificate SHA-256 digest:[[:space:]]+([[:xdigit:]]{64})[[:space:]]*$/\3/p' | tr '[:upper:]' '[:lower:]' | sort -u
           }
@@ -110,32 +134,35 @@ jobs:
             [[ -f "$apk" ]] || { echo "::error::Missing $apk"; exit 1; }
             actual="$(certs "$apk")"
             [[ "$expected" == "$actual" ]] || { echo "::error::Signing certificate mismatch for $abi"; exit 1; }
+            badging="$("$aapt2" dump badging "$apk")"
+            package_line="$(printf '%s\n' "$badging" | sed -n '/^package: /p')"
+            [[ "$package_line" == *"versionCode='$RELEASE_VERSION_CODE'"* && "$package_line" == *"versionName='$RELEASE_VERSION_NAME'"* ]] || { echo "::error::APK version mismatch for $abi"; exit 1; }
             cp "$apk" release-assets/
           done
           (cd release-assets && sha256sum *.apk > SHA256SUMS.txt)
 
-      - name: Publish verified prerelease
+      - name: Publish verified release
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
-          version="$(sed -n 's/^[[:space:]]*versionName = "\(.*\)".*/\1/p' app/build.gradle.kts)"
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[a-z0-9-]+$ ]] || { echo "::error::Unexpected prerelease version"; exit 1; }
+          version="$RELEASE_VERSION_NAME"
+          [[ "$version" =~ ^[0-9]\.[0-9]\.[0-9]$ ]] || { echo "::error::Expected single-digit x.x.x version"; exit 1; }
           tag="v$version"
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "::error::Release already exists; refusing to overwrite it"
             exit 1
           fi
           cat > "$RUNNER_TEMP/release-notes.md" <<'NOTES'
-          Android workspace preview: responsive phone layout, Drive and file handling improvements,
+          Android workspace: responsive phone layout, Drive and file handling improvements,
           and a separate Personal AI workspace with Drive-backed data.
 
-          Signing key changed: back up local data and uninstall older versions before installing this release.
+          If upgrading from v1.0.x signed with the original key, back up local data and uninstall before installing.
           Use the ARM64 APK for most modern Android phones, or the universal APK if unsure.
           This preview needs physical-device validation of Google sign-in, Drive operations and AI runtime connectivity.
           Native on-device model execution is not included in this preview.
           NOTES
           gh release create "$tag" release-assets/* --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" --title "Colab Android $version" \
-            --notes-file "$RUNNER_TEMP/release-notes.md" --prerelease --latest=false
+            --notes-file "$RUNNER_TEMP/release-notes.md" --latest
