@@ -24,7 +24,10 @@ import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun AiScreen(controller: AiController, onBack: () -> Unit, onFiles: () -> Unit) {
+fun AiScreen(
+    controller: AiController, onBack: () -> Unit, onFiles: () -> Unit,
+    onOpenColabModel: () -> Unit, backgroundRunning: Boolean, onBackground: () -> Unit,
+) {
     val data by controller.data.collectAsState()
     val busy by controller.busy.collectAsState()
     val loading by controller.loading.collectAsState()
@@ -35,6 +38,8 @@ fun AiScreen(controller: AiController, onBack: () -> Unit, onFiles: () -> Unit) 
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     var draft by rememberSaveable(data.selected) { mutableStateOf("") }
+    var colabModel by rememberSaveable { mutableStateOf(false) }
+    var backgroundConfirm by rememberSaveable { mutableStateOf(false) }
     var settings by rememberSaveable { mutableStateOf(false) }
     var history by rememberSaveable { mutableStateOf(false) }
     var delete by remember { mutableStateOf(false) }
@@ -73,6 +78,12 @@ fun AiScreen(controller: AiController, onBack: () -> Unit, onFiles: () -> Unit) 
             TextButton(onClick = onBack) { Text("Notebook") }
             Text("Personal AI", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
             TextButton(onClick = { settings = true }, enabled = !busy && !loading) { Text("Model") }
+        }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Button(onClick = { colabModel = true }, modifier = Modifier.weight(1f)) { Text("Run on Colab · T4 / CPU") }
+            TextButton(onClick = { if (backgroundRunning) onBackground() else backgroundConfirm = true }) {
+                Text(if (backgroundRunning) "Stop BG" else "Background")
+            }
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             TextButton(onClick = { history = true }) { Text("History") }
@@ -144,6 +155,20 @@ fun AiScreen(controller: AiController, onBack: () -> Unit, onFiles: () -> Unit) 
         }
     }
 
+    if (colabModel) AlertDialog(
+        onDismissRequest = { colabModel = false },
+        title = { Text("Run a personal model in Colab") },
+        text = { Text("Opens a real inference notebook: Dolphin 3B with 4-bit T4 GPU inference, or Dolphin 1.5B on CPU. Select the hardware in Runtime, mount your Drive, and run the setup cells. Model files and conversation history stay in your Drive. Save your current notebook before opening. GPU availability is not guaranteed.") },
+        confirmButton = { TextButton(onClick = { colabModel = false; onOpenColabModel() }) { Text("Open model notebook") } },
+        dismissButton = { TextButton(onClick = { colabModel = false }) { Text("Cancel") } },
+    )
+    if (backgroundConfirm) AlertDialog(
+        onDismissRequest = { backgroundConfirm = false },
+        title = { Text("Start background mode?") },
+        text = { Text("Android client retention for up to two hours with a Stop notification. This does not bypass Colab time limits or guarantee inference. May use extra battery.") },
+        confirmButton = { TextButton(onClick = { backgroundConfirm = false; onBackground() }) { Text("Start") } },
+        dismissButton = { TextButton(onClick = { backgroundConfirm = false }) { Text("Cancel") } },
+    )
     if (settings) {
         var endpoint by remember { mutableStateOf(data.endpoint.ifBlank { "http://127.0.0.1:8080/v1" }) }
         var model by remember { mutableStateOf(data.model) }

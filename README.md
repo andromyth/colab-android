@@ -112,3 +112,9 @@ See [Workspace preview setup and validation](docs/WORKSPACE_PREVIEW.md) for
 the newer mobile layout, Google Drive integration, Personal AI section, backup
 format, setup and limitations. The earlier Phase 1 device gate results above
 are historical and do not certify the preview.
+
+## Mobile runtime update
+
+See [Mobile execution and personal models](docs/MOBILE_RUNTIME_UPDATE.md) for
+the current notebook controls, background-mode limits and T4/CPU model notebook.
+The older Phase 1 permission and background descriptions above are historical.
