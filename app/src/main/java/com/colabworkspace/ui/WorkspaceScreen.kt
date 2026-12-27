@@ -92,6 +92,8 @@ fun WorkspaceRoute(
     onSaveDownload: (PendingDownload) -> Unit,
     onOpenSection: (String) -> Unit,
     onExternalBrowser: () -> Unit,
+    backgroundRunning: Boolean,
+    onBackground: () -> Unit,
 ) {
     val state by browser.state.collectAsState()
     val imeVisible = WindowInsets.isImeVisible
@@ -101,6 +103,8 @@ fun WorkspaceRoute(
     val edgeToEdge = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
     val keyboard = LocalSoftwareKeyboardController.current
     val snackbarHostState = remember { SnackbarHostState() }
+    var showRunAllConfirm by rememberSaveable { mutableStateOf(false) }
+    var showBackgroundConfirm by rememberSaveable { mutableStateOf(false) }
     var showReloadConfirm by rememberSaveable { mutableStateOf(false) }
     var reloadReason by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingViewport by rememberSaveable { mutableStateOf<Boolean?>(null) }
@@ -201,6 +205,9 @@ fun WorkspaceRoute(
                         popupActive = activePopup != null,
                         onClosePopup = { browser.closeTopPopup() },
                         onDone = { keyboard?.hide() },
+                        onRun = if (activePopup == null && Urls.originOf(state.currentUrl) == "https://colab.research.google.com") {
+                            { browser.notebookAction("run") }
+                        } else null,
                     )
                     activePopup != null -> PopupTopBar(
                         popup = activePopup,
@@ -258,7 +265,26 @@ fun WorkspaceRoute(
                     modifier = if (edgeToEdge) Modifier.navigationBarsPadding() else Modifier,
                 ) {
                     HorizontalDivider()
-                    BrowserToolbar(
+                    if (activePopup == null) {
+                        val isColab = com.colabworkspace.util.Urls.originOf(state.currentUrl) == "https://colab.research.google.com"
+                        // Two compact, non-scrolling rows: the important controls
+                        // never disappear beyond the width of a portrait phone.
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            WorkspaceAction("Editor", Modifier.weight(1f), isColab) { browser.notebookAction("notebook") }
+                            WorkspaceAction("Run cell", Modifier.weight(1f), isColab) { browser.notebookAction("run") }
+                            WorkspaceAction("Run all", Modifier.weight(1f), isColab) { showRunAllConfirm = true }
+                            WorkspaceAction("↑", Modifier.weight(.55f), isColab) { browser.notebookAction("up") }
+                            WorkspaceAction("↓", Modifier.weight(.55f), isColab) { browser.notebookAction("down") }
+                        }
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            WorkspaceAction("AI Models", Modifier.weight(1f)) { onOpenSection("ai") }
+                            WorkspaceAction("Drive", Modifier.weight(.8f)) { onOpenSection("files") }
+                            WorkspaceAction(if (backgroundRunning) "BG on · Stop" else "Background", Modifier.weight(1.25f)) {
+                                if (backgroundRunning) onBackground() else showBackgroundConfirm = true
+                            }
+                        }
+                    }
+                    if (activePopup != null || headerExpanded) BrowserToolbar(
                         state = state,
                         popup = activePopup,
                         browser = browser,
@@ -322,6 +348,27 @@ fun WorkspaceRoute(
         }
     }
 
+    if (showRunAllConfirm) AlertDialog(
+        onDismissRequest = { showRunAllConfirm = false },
+        title = { Text("Run all notebook cells?") },
+        text = { Text("This requests execution of every code cell in the open Colab notebook. Review the code first.") },
+        confirmButton = { TextButton(onClick = {
+            showRunAllConfirm = false
+            browser.notebookAction("runAll")
+        }) { Text("Run all") } },
+        dismissButton = { TextButton(onClick = { showRunAllConfirm = false }) { Text("Cancel") } },
+    )
+    if (showBackgroundConfirm) AlertDialog(
+        onDismissRequest = { showBackgroundConfirm = false },
+        title = { Text("Run in background?") },
+        text = { Text("Keeps the Android client at higher priority for up to two hours, even when switching apps. May increase battery use. Colab still controls its runtime and GPU limits; this cannot ensure uninterrupted execution.") },
+        confirmButton = { TextButton(onClick = {
+            showBackgroundConfirm = false
+            onBackground()
+        }) { Text("Start") } },
+        dismissButton = { TextButton(onClick = { showBackgroundConfirm = false }) { Text("Cancel") } },
+    )
+
     if (showReloadConfirm) {
         AlertDialog(
             onDismissRequest = {
@@ -361,11 +408,28 @@ fun WorkspaceRoute(
 }
 
 @Composable
+private fun WorkspaceAction(label: String, modifier: Modifier, enabled: Boolean = true, onClick: () -> Unit) {
+    TextButton(onClick = onClick, enabled = enabled, modifier = modifier.heightIn(min = 42.dp),
+        contentPadding = PaddingValues(horizontal = 1.dp, vertical = 2.dp)) {
+        Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
+    }
+}
+
+@Composable
 private fun BrowserSurface(browser: BrowserSessionHolder) {
     AndroidView(
         factory = { context ->
             GeckoView(context).apply {
                 setBackgroundColor(AndroidColor.WHITE)
+                // Gecko owns the gesture; do not let an ancestor intercept notebook drags.
+                setOnTouchListener { view, event ->
+                    when (event.actionMasked) {
+                        android.view.MotionEvent.ACTION_DOWN -> view.parent?.requestDisallowInterceptTouchEvent(true)
+                        android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL ->
+                            view.parent?.requestDisallowInterceptTouchEvent(false)
+                    }
+                    false
+                }
                 browser.attach(this)
             }
         },
@@ -706,6 +770,7 @@ private fun CompactImeBar(
     popupActive: Boolean,
     onClosePopup: () -> Unit,
     onDone: () -> Unit,
+    onRun: (() -> Unit)?,
 ) {
     Surface(color = MaterialTheme.colorScheme.surface) {
         Row(
@@ -720,6 +785,7 @@ private fun CompactImeBar(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(modifier = Modifier.weight(1f))
+            if (onRun != null) TextButton(onClick = onRun) { Text("Run cell") }
             if (popupActive) {
                 TextButton(
                     onClick = onClosePopup,

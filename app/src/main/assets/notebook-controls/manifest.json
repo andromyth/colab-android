@@ -1,0 +1,12 @@
+{
+  "manifest_version": 2,
+  "name": "Colab Workspace notebook controls",
+  "version": "1.0",
+  "browser_specific_settings": {"gecko": {"id": "notebook-controls@colabworkspace.local"}},
+  "permissions": ["nativeMessaging", "nativeMessagingFromContent", "geckoViewAddons"],
+  "content_scripts": [{
+    "matches": ["https://colab.research.google.com/*"],
+    "js": ["controls.js"],
+    "run_at": "document_idle"
+  }]
+}

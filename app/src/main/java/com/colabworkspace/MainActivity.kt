@@ -1,9 +1,13 @@
 package com.colabworkspace
 
+import android.Manifest
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.ComponentName
+import android.content.pm.PackageManager
+import androidx.core.content.ContextCompat
+import com.colabworkspace.session.BackgroundSessionService
 import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
@@ -47,6 +51,30 @@ class MainActivity : ComponentActivity() {
     private var filePromptId: Long? = null
     private var downloadRequestId: Long? = null
     private var section by mutableStateOf("notebooks")
+
+    private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) startBackgroundMode()
+        else toast("Enable notifications to use background mode with a visible Stop control.")
+    }
+
+    private fun startBackgroundMode() {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
+        }
+        runCatching {
+            ContextCompat.startForegroundService(this, Intent(this, BackgroundSessionService::class.java).apply {
+                action = BackgroundSessionService.START
+            })
+        }.onFailure { toast("Background mode could not start. Return to the app and try again.") }
+    }
+
+    private fun toggleBackgroundMode() {
+        if (BackgroundSessionService.running.value) {
+            stopService(Intent(this, BackgroundSessionService::class.java))
+        } else startBackgroundMode()
+    }
 
     private val driveAuthorization =
         registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
@@ -142,12 +170,18 @@ class MainActivity : ComponentActivity() {
         setContent {
             ColabWorkspaceTheme {
                 val state by app.browser.state.collectAsState()
+                val backgroundRunning by BackgroundSessionService.running.collectAsState()
                 // A pending browser prompt takes precedence over the other sections.
                 val browserRequired = isInPip || state.isFullScreen || state.popup != null ||
                     state.pendingFilePrompt != null || state.pendingDownload != null || state.pendingJsPrompt != null
                 when (if (browserRequired) "notebooks" else section) {
                     "ai" -> com.colabworkspace.ai.AiScreen(app.ai, onBack = { section = "notebooks" },
-                        onFiles = { section = "files" })
+                        onFiles = { section = "files" },
+                        onOpenColabModel = {
+                            if (app.browser.loadUserInput("https://colab.research.google.com/github/andromyth/colab-android/blob/main/notebooks/Personal_AI.ipynb")) section = "notebooks"
+                        },
+                        backgroundRunning = backgroundRunning,
+                        onBackground = ::toggleBackgroundMode)
                     "files" -> com.colabworkspace.drive.FilesScreen(app.ai, app.drive,
                         onBack = { section = "notebooks" }, onConnect = ::connectDrive)
                     "diagnostics" -> com.colabworkspace.ui.DiagnosticsScreen(
@@ -162,6 +196,8 @@ class MainActivity : ComponentActivity() {
                         onSaveDownload = ::launchDownloadPicker,
                         onOpenSection = { section = it },
                         onExternalBrowser = ::openExternalBrowser,
+                        backgroundRunning = backgroundRunning,
+                        onBackground = ::toggleBackgroundMode,
                     )
                 }
             }
@@ -178,8 +214,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        section = "notebooks"
-        app.browser.handleIntent(intent)
+        if (app.browser.handleIntent(intent)) section = "notebooks"
     }
 
     override fun onResume() {

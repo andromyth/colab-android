@@ -35,6 +35,8 @@ import org.mozilla.geckoview.GeckoSessionSettings
 import org.mozilla.geckoview.GeckoView
 import org.mozilla.geckoview.StorageController
 import org.mozilla.geckoview.WebResponse
+import org.mozilla.geckoview.WebExtension
+import org.json.JSONObject
 import java.lang.ref.WeakReference
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicLong
@@ -131,6 +133,8 @@ class BrowserSessionHolder(
     private var currentView: WeakReference<GeckoView>? = null
     private var currentUrl: String = UrlPolicy.COLAB_HOME
     private var foreground = false
+    private var notebookPort: WebExtension.Port? = null
+    private var backgroundPriority = false
     private var desktopViewport: Boolean = prefs.getBoolean(KEY_DESKTOP_VIEWPORT, false)
 
     @Volatile
@@ -179,6 +183,7 @@ class BrowserSessionHolder(
         attachDelegates(newSession)
         newSession.open(runtime)
         session = newSession
+        if (backgroundPriority) newSession.setPriorityHint(GeckoSession.PRIORITY_HIGH)
 
         val restoredUrl = prefs.getString(KEY_LAST_URL, null)
         val restoredVerified = prefs.getLong(KEY_LAST_VERIFIED, 0L)
@@ -202,7 +207,42 @@ class BrowserSessionHolder(
             "session_opened",
             "engine=GeckoView initial_origin=${Urls.originOf(initial)} desktop_ua=$desktopViewport desktop_viewport=$desktopViewport",
         )
-        newSession.loadUri(initial)
+        // The bundled, origin-limited extension sends only action outcomes.
+        // Browser startup continues even if the extension cannot be installed.
+        var initialNavigationDone = false
+        fun finishInitialNavigation() {
+            if (initialNavigationDone) return
+            initialNavigationDone = true
+            // Do not replace a URL the user navigated to during installation.
+            if (currentUrl == initial) newSession.loadUri(initial)
+        }
+        mainHandler.postDelayed({ finishInitialNavigation() }, 3000)
+        runtime.webExtensionController.ensureBuiltIn(
+            "resource://android/assets/notebook-controls/", "notebook-controls@colabworkspace.local"
+        ).accept({ extension ->
+            if (extension != null) newSession.webExtensionController.setMessageDelegate(
+                extension, object : WebExtension.MessageDelegate {
+                    override fun onConnect(port: WebExtension.Port) {
+                        notebookPort = port
+                        port.setDelegate(object : WebExtension.PortDelegate {
+                            override fun onDisconnect(port: WebExtension.Port) {
+                                if (notebookPort === port) notebookPort = null
+                            }
+                            override fun onPortMessage(message: Any, port: WebExtension.Port) {
+                                if (notebookPort !== port) return
+                                val reply = message as? JSONObject ?: return
+                                val action = reply.optString("action")
+                                if (!reply.optBoolean("handled")) fallbackNotebookAction(action)
+                            }
+                        })
+                    }
+                }, "notebookControls"
+            )
+            finishInitialNavigation()
+        }, {
+            diagnostics.record("notebook_controls_unavailable", "extension_install_failed")
+            finishInitialNavigation()
+        })
         return newSession
     }
 
@@ -370,12 +410,50 @@ class BrowserSessionHolder(
         )
     }
 
+    fun setBackgroundPriority(enabled: Boolean) {
+        backgroundPriority = enabled
+        session?.setPriorityHint(if (enabled) GeckoSession.PRIORITY_HIGH else GeckoSession.PRIORITY_DEFAULT)
+        diagnostics.record("background_priority", "enabled=$enabled")
+    }
+
+    fun notebookAction(action: String) {
+        if (currentOrigin() != "https://colab.research.google.com" || popupSessions.isNotEmpty()) {
+            publishMessage("Open a Colab notebook first.")
+            return
+        }
+        if (action in setOf("notebook", "runAll", "up", "down")) {
+            val port = notebookPort
+            if (port != null && runCatching { port.postMessage(JSONObject().put("action", action)) }.isSuccess) return
+        }
+        fallbackNotebookAction(action)
+    }
+
+    private fun fallbackNotebookAction(action: String) {
+        if (currentOrigin() != "https://colab.research.google.com" || popupSessions.isNotEmpty()) return
+        when (action) {
+            "run" -> {
+                if (sendKey(KeyEvent.KEYCODE_ENTER, KeyEvent.META_CTRL_ON))
+                    publishMessage("Run cell requested. Verify the selected cell output.")
+                else publishMessage("Select a code cell in Notebook and try Run cell again.")
+            }
+            "runAll" -> {
+                if (sendKey(KeyEvent.KEYCODE_F9, KeyEvent.META_CTRL_ON))
+                    publishMessage("Run all requested. Verify execution in the notebook.")
+                else publishMessage("Open the Notebook editor and try Run all again.")
+            }
+            "up" -> sendKey(KeyEvent.KEYCODE_PAGE_UP)
+            "down" -> sendKey(KeyEvent.KEYCODE_PAGE_DOWN)
+            "notebook" -> publishMessage("Tap Notebook or close Gemini with × to reveal the cells.")
+        }
+    }
+
     fun sendKey(keyCode: Int, metaState: Int = 0): Boolean {
         val view = currentView?.get() ?: return false
         if (!view.hasFocus()) {
-            view.requestFocus()
-            publishMessage("Tap the notebook editor first. Keys are sent to the focused web page.")
-            return false
+            if (!view.requestFocus()) {
+                publishMessage("Tap the notebook editor first.")
+                return false
+            }
         }
         val now = SystemClock.uptimeMillis()
         val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, metaState)
