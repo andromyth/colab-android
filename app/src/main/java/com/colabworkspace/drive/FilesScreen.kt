@@ -27,7 +27,7 @@ import kotlinx.coroutines.withContext
 @Composable
 fun FilesScreen(
     ai: AiController, drive: DriveController, onBack: () -> Unit, onConnect: () -> Unit,
-    onOpenDrive: () -> Unit, onOAuthSettings: () -> Unit, signingSha1: String,
+    onChooseAccount: () -> Unit, onOpenDrive: () -> Unit, onOAuthSettings: () -> Unit, signingSha1: String,
 ) {
     val state by drive.state.collectAsState()
     val chatBusy by ai.busy.collectAsState()
@@ -162,6 +162,8 @@ fun FilesScreen(
                         Text(if (state.authorizing) "Waiting for Google…" else "Connect Google")
                     }
                 }
+                if (!state.connected) OutlinedButton(onClick = onChooseAccount, enabled = idle,
+                    modifier = Modifier.fillMaxWidth()) { Text("Choose Google account") }
                 if (state.connected) Button(onClick = { upload.launch(arrayOf("*/*")) }, enabled = idle,
                     modifier = Modifier.fillMaxWidth()) { Text("Upload a file to Drive") }
                 OutlinedButton(onClick = onOpenDrive, modifier = Modifier.fillMaxWidth()) { Text("Open Google Drive") }

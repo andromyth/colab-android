@@ -1,6 +1,8 @@
 package com.colabworkspace
 
 import android.Manifest
+import android.accounts.Account
+import android.accounts.AccountManager
 import android.app.Activity
 import android.app.PictureInPictureParams
 import android.util.Rational
@@ -105,6 +107,15 @@ class MainActivity : ComponentActivity() {
         } else startBackgroundMode()
     }
 
+    private val driveAccountPicker =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val name = result.data?.getStringExtra(AccountManager.KEY_ACCOUNT_NAME)
+            val type = result.data?.getStringExtra(AccountManager.KEY_ACCOUNT_TYPE)
+            if (result.resultCode != Activity.RESULT_OK || name.isNullOrBlank() || type != "com.google") {
+                app.drive.authError("No Google account selected.")
+            } else requestDriveAuthorization(Account(name, "com.google"))
+        }
+
     private val driveAuthorization =
         registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
             val data = result.data
@@ -119,13 +130,14 @@ class MainActivity : ComponentActivity() {
                     if (result.resultCode == Activity.RESULT_OK) acceptDriveAuthorization(authorization)
                     else app.drive.authError(DriveAuthorizationStatus.message(null, cancelled = true))
                 }
-                .onFailure { reportDriveAuthFailure(it, result.resultCode != Activity.RESULT_OK) }
+                .onFailure { reportDriveAuthFailure(it, "consent", result.resultCode != Activity.RESULT_OK) }
         }
 
-    private fun reportDriveAuthFailure(error: Throwable, cancelled: Boolean = false) {
+    private fun reportDriveAuthFailure(error: Throwable, stage: String, cancelled: Boolean = false) {
         val code = (error as? ApiException)?.statusCode
-        app.diagnostics.record("drive_authorization_failed", "status=${code ?: "unknown"} cancelled=$cancelled")
-        app.drive.authError(DriveAuthorizationStatus.message(code, cancelled))
+        app.diagnostics.record("drive_authorization_failed", "stage=$stage status=${code ?: "unknown"} cancelled=$cancelled")
+        val label = if (stage == "consent") "Consent response" else "Authorization request"
+        app.drive.authError("$label · " + DriveAuthorizationStatus.message(code, cancelled))
     }
 
     private fun acceptDriveAuthorization(result: AuthorizationResult) {
@@ -135,16 +147,35 @@ class MainActivity : ComponentActivity() {
         } else app.drive.connect(token)
     }
 
-    private fun connectDrive() {
+    private fun connectDrive(choose: Boolean = false) {
         if (!app.drive.beginAuthorization()) return
         val services = GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(this)
         if (services != ConnectionResult.SUCCESS) {
             app.drive.authError("Google Play services unavailable (status $services). Update Play services or open Drive directly.")
             return
         }
-        val request = AuthorizationRequest.builder()
-            .setRequestedScopes(listOf(Scope(DriveController.SCOPE))).build()
+        if (choose) {
+            runCatching {
+                driveAccountPicker.launch(AccountManager.newChooseAccountIntent(
+                    null, null, arrayOf("com.google"), null, null, null, null
+                ))
+            }.onFailure { app.drive.authError("Account picker unavailable. Use Connect Google or the Drive app.") }
+        } else requestDriveAuthorization(null)
+    }
+
+    private fun requestDriveAuthorization(account: Account?, retried: Boolean = false) {
+        fun failed(error: Throwable) {
+            if (DriveAuthorizationStatus.retryRequest((error as? ApiException)?.statusCode, retried) &&
+                !isFinishing && !isDestroyed && lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+                app.diagnostics.record("drive_authorization_retry", "stage=request status=8")
+                requestDriveAuthorization(account, retried = true)
+            } else reportDriveAuthFailure(error, "request")
+        }
         runCatching {
+            val request = AuthorizationRequest.builder()
+                .setRequestedScopes(listOf(Scope(DriveController.SCOPE)))
+                .apply { if (account != null) setAccount(account) }
+                .build()
             Identity.getAuthorizationClient(this).authorize(request)
                 .addOnSuccessListener { result ->
                     if (result.hasResolution()) {
@@ -152,11 +183,12 @@ class MainActivity : ComponentActivity() {
                         if (pending == null) app.drive.authError("Google returned a missing consent request. Retry.")
                         else runCatching {
                             driveAuthorization.launch(IntentSenderRequest.Builder(pending.intentSender).build())
-                        }.onFailure { reportDriveAuthFailure(it) }
+                        }.onFailure { reportDriveAuthFailure(it, "launch") }
                     } else acceptDriveAuthorization(result)
                 }
-                .addOnFailureListener { reportDriveAuthFailure(it) }
-        }.onFailure { reportDriveAuthFailure(it) }
+                .addOnFailureListener { failed(it) }
+                .addOnCanceledListener { app.drive.authError("Google authorization request cancelled.") }
+        }.onFailure { failed(it) }
     }
 
     private fun openDriveDirectly() {
@@ -268,7 +300,8 @@ class MainActivity : ComponentActivity() {
                         backgroundRunning = backgroundRunning,
                         onBackground = ::toggleBackgroundMode)
                     "files" -> com.colabworkspace.drive.FilesScreen(app.ai, app.drive,
-                        onBack = ::returnToWorkspace, onConnect = ::connectDrive,
+                        onBack = ::returnToWorkspace, onConnect = { connectDrive() },
+                        onChooseAccount = { connectDrive(choose = true) },
                         onOpenDrive = ::openDriveDirectly, onOAuthSettings = ::openOAuthSettings,
                         signingSha1 = installedSigningSha1())
                     "diagnostics" -> com.colabworkspace.ui.DiagnosticsScreen(
