@@ -60,6 +60,7 @@ fun DiagnosticsScreen(
     BackHandler(onBack = onBack)
     val state by browser.state.collectAsState()
     val events by diagnostics.events.collectAsState()
+    val running by com.colabworkspace.session.BackgroundSessionService.running.collectAsState()
     val context = LocalContext.current
     var showClearConfirm by remember { mutableStateOf(false) }
     var trial by remember { mutableStateOf(trials.current()) }
@@ -192,11 +193,8 @@ fun DiagnosticsScreen(
                             ) { Text("Clear trial") }
                         }
                         Text(
-                            "No foreground service is used in Phase 1. Android has no FGS type " +
-                                "that lawfully covers continuous browser-session monitoring; " +
-                                "dataSync is for transfer and is time-limited, and specialUse is " +
-                                "not a generic exemption. PiP/foreground UI and best-effort " +
-                                "recovery are the supported fallbacks under evaluation.",
+                            if (running) "Background service active. The notification has a Stop action."
+                            else "Background service off. Tap Background in the notebook to start it.",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -223,8 +221,17 @@ fun DiagnosticsScreen(
             }
 
             item {
+                Text("Check whether Python restarted", fontWeight = FontWeight.SemiBold)
+                Text("Run this in a notebook cell before switching apps and again after reconnecting. The same ID means the Python variable survived. Check your experiment output separately.")
+                androidx.compose.foundation.text.selection.SelectionContainer {
+                    Text("import uuid\nprint(globals().setdefault('_workspace_session_id', uuid.uuid4().hex))",
+                        fontFamily = FontFamily.Monospace)
+                }
+            }
+
+            item {
                 OutlinedButton(onClick = onOpenBatterySettings) {
-                    Text("Battery optimization settings (guidance only)")
+                    Text("App settings · Battery and picture-in-picture")
                 }
             }
 

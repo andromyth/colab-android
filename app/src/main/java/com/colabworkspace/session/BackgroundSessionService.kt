@@ -57,6 +57,7 @@ class BackgroundSessionService : Service() {
                     acquire(LIMIT_MS)
                 }
             app.browser.setBackgroundPriority(true)
+            app.diagnostics.record("background_service_started", "limit_minutes=120")
             _running.value = true
             handler.postDelayed(expire, LIMIT_MS)
         } catch (_: Exception) {
@@ -89,6 +90,7 @@ class BackgroundSessionService : Service() {
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
         app.browser.setBackgroundPriority(false)
+        app.diagnostics.record("background_service_stopped", "service_destroyed")
         _running.value = false
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()

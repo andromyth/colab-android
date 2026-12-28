@@ -2,6 +2,9 @@ package com.colabworkspace
 
 import android.Manifest
 import android.app.Activity
+import android.app.PictureInPictureParams
+import android.util.Rational
+import androidx.compose.runtime.LaunchedEffect
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.ComponentName
@@ -53,6 +56,24 @@ class MainActivity : ComponentActivity() {
         get() = application as ColabWorkspaceApp
 
     private var isInPip by mutableStateOf(false)
+    private var floatAfterStart by mutableStateOf(false)
+
+    private fun floatNotebook() {
+        val page = app.browser.state.value
+        if (section != "notebooks" || page.popup != null || !page.editorReady ||
+            page.pendingJsPrompt != null || page.pendingFilePrompt != null ||
+            page.pendingDownload != null || !page.isForeground || isInPictureInPictureMode) {
+            toast("Return to a loaded notebook and choose Actions → Float notebook.")
+            return
+        }
+        val opened = packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE) &&
+            runCatching {
+                enterPictureInPictureMode(PictureInPictureParams.Builder()
+                    .setAspectRatio(Rational(3, 4)).build())
+            }.getOrDefault(false)
+        app.diagnostics.record("notebook_float", "accepted=$opened")
+        if (!opened) toast("Floating window unavailable. Check picture-in-picture permission in app settings.")
+    }
     private var filePromptId: Long? = null
     private var downloadRequestId: Long? = null
     private var section by mutableStateOf("home")
@@ -62,7 +83,7 @@ class MainActivity : ComponentActivity() {
 
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) startBackgroundMode()
-        else toast("Enable notifications to use background mode with a visible Stop control.")
+        else { floatAfterStart = false; toast("Enable notifications to use background mode with a visible Stop control.") }
     }
 
     private fun startBackgroundMode() {
@@ -75,7 +96,7 @@ class MainActivity : ComponentActivity() {
             ContextCompat.startForegroundService(this, Intent(this, BackgroundSessionService::class.java).apply {
                 action = BackgroundSessionService.START
             })
-        }.onFailure { toast("Background mode could not start. Return to the app and try again.") }
+        }.onFailure { floatAfterStart = false; toast("Background mode could not start. Return to the app and try again.") }
     }
 
     private fun toggleBackgroundMode() {
@@ -198,6 +219,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         filePromptId = savedInstanceState?.getLong("file_prompt", -1L)?.takeIf { it >= 0 }
         downloadRequestId = savedInstanceState?.getLong("download_request", -1L)?.takeIf { it >= 0 }
+        isInPip = isInPictureInPictureMode
         returnToWorkspace()
         savedInstanceState?.getString("workspace_section")?.let {
             if (it != "notebooks" || app.browser.hasSession) section = it
@@ -217,6 +239,18 @@ class MainActivity : ComponentActivity() {
             ColabWorkspaceTheme {
                 val state by app.browser.state.collectAsState()
                 val backgroundRunning by BackgroundSessionService.running.collectAsState()
+                LaunchedEffect(backgroundRunning, floatAfterStart, state.isForeground) {
+                    if (floatAfterStart && backgroundRunning && state.isForeground) {
+                        floatAfterStart = false
+                        floatNotebook()
+                    }
+                }
+                LaunchedEffect(floatAfterStart) {
+                    if (floatAfterStart) {
+                        kotlinx.coroutines.delay(30000)
+                        floatAfterStart = false
+                    }
+                }
                 // A pending browser prompt takes precedence over the other sections.
                 val browserRequired = isInPip || state.isFullScreen || state.popup != null ||
                     state.pendingFilePrompt != null || state.pendingDownload != null || state.pendingJsPrompt != null
@@ -240,7 +274,11 @@ class MainActivity : ComponentActivity() {
                     "diagnostics" -> com.colabworkspace.ui.DiagnosticsScreen(
                         app.browser, app.diagnostics, app.trials,
                         onBack = ::returnToWorkspace,
-                        onOpenBatterySettings = { startActivity(Intent(android.provider.Settings.ACTION_BATTERY_SAVER_SETTINGS)) },
+                        onOpenBatterySettings = {
+                            runCatching { startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:$packageName"))) }
+                                .onFailure { toast("Open Android Settings → Apps → Colab Workspace → Battery.") }
+                        },
                     )
                     else -> WorkspaceRoute(
                         browser = app.browser,
@@ -250,7 +288,11 @@ class MainActivity : ComponentActivity() {
                         onOpenSection = { section = it },
                         onExternalBrowser = ::openExternalBrowser,
                         backgroundRunning = backgroundRunning,
-                        onBackground = ::toggleBackgroundMode,
+                        onBackground = { floating ->
+                            floatAfterStart = floating && !BackgroundSessionService.running.value
+                            toggleBackgroundMode()
+                        },
+                        onFloat = ::floatNotebook,
                     )
                 }
             }
@@ -293,7 +335,8 @@ class MainActivity : ComponentActivity() {
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         isInPip = isInPictureInPictureMode
-        app.browser.setForeground(true)
+        app.diagnostics.record("picture_in_picture", "visible=$isInPip")
+        app.browser.setForeground(isInPip || lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED))
     }
 
     private fun launchFilePicker(pending: PendingFilePrompt) {

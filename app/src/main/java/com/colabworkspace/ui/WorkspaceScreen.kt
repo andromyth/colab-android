@@ -129,7 +129,8 @@ fun WorkspaceRoute(
     onOpenSection: (String) -> Unit,
     onExternalBrowser: () -> Unit,
     backgroundRunning: Boolean,
-    onBackground: () -> Unit,
+    onBackground: (Boolean) -> Unit,
+    onFloat: () -> Unit,
 ) {
     val state by browser.state.collectAsState()
     val config = LocalConfiguration.current
@@ -330,7 +331,7 @@ fun WorkspaceRoute(
                             state.session.browser.status != SessionStatus.ERROR &&
                             state.session.browser.status != SessionStatus.OFFLINE
                         val askBackground = {
-                            if (backgroundRunning) onBackground() else showBackgroundConfirm = true
+                            if (backgroundRunning) onBackground(false) else showBackgroundConfirm = true
                         }
                         val askReload = {
                             reloadReason = null
@@ -343,7 +344,7 @@ fun WorkspaceRoute(
                             WorkspaceAction("Run all", Modifier.weight(1f), canUseNotebook && state.editorReady) { showRunAllConfirm = true }
                             WorkspaceAction("↑", Modifier.weight(.55f), canUseNotebook) { browser.notebookAction("up") }
                             WorkspaceAction("↓", Modifier.weight(.55f), canUseNotebook) { browser.notebookAction("down") }
-                            NotebookActionsMenu(Modifier.weight(1f), browser, canUseNotebook, askReload, onExternalBrowser)
+                            NotebookActionsMenu(Modifier.weight(1f), browser, canUseNotebook, askReload, onExternalBrowser, onFloat, state.editorReady)
                             if (wide) {
                                 WorkspaceAction("Editor", Modifier.weight(1f), canUseNotebook) { browser.notebookAction("notebook") }
                                 WorkspaceAction("AI", Modifier.weight(.7f)) { onOpenSection("ai") }
@@ -456,11 +457,22 @@ fun WorkspaceRoute(
     if (showBackgroundConfirm) AlertDialog(
         onDismissRequest = { showBackgroundConfirm = false },
         title = { Text("Run in background?") },
-        text = { Text("Keeps the Android client at higher priority for up to two hours, even when switching apps. May increase battery use. Colab still controls its runtime and GPU limits; this cannot ensure uninterrupted execution.") },
+        text = {
+            Column {
+                Text("Background mode raises app priority for up to two hours and uses more battery. Colab may still disconnect.")
+                if (state.editorReady) {
+                    Text("Float keeps the notebook visible over other apps. Expand the window to return.")
+                    Button(onClick = {
+                        showBackgroundConfirm = false
+                        onBackground(true)
+                    }, modifier = Modifier.fillMaxWidth()) { Text("Start and float notebook") }
+                }
+            }
+        },
         confirmButton = { TextButton(onClick = {
             showBackgroundConfirm = false
-            onBackground()
-        }) { Text("Start") } },
+            onBackground(false)
+        }) { Text("Start without floating") } },
         dismissButton = { TextButton(onClick = { showBackgroundConfirm = false }) { Text("Cancel") } },
     )
 
@@ -517,11 +529,15 @@ private fun NotebookActionsMenu(
     notebookReady: Boolean,
     onReload: () -> Unit,
     onOpenExternal: () -> Unit,
+    onFloat: () -> Unit,
+    editorReady: Boolean,
 ) {
     var expanded by remember { mutableStateOf(false) }
     Box(modifier) {
         WorkspaceAction("Actions", Modifier.fillMaxWidth()) { expanded = true }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            DropdownMenuItem(text = { Text("Float notebook") }, enabled = notebookReady && editorReady,
+                onClick = { expanded = false; onFloat() })
             DropdownMenuItem(text = { Text("Open Colab home") }, onClick = {
                 expanded = false
                 browser.loadUserInput(com.colabworkspace.browser.UrlPolicy.COLAB_HOME)
